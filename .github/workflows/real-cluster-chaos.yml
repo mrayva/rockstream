@@ -1,4 +1,4 @@
-# One worker failure against real Kafka and MinIO; one sample, no p99 claim.
+# Real Kafka and MinIO worker, ACK, sink-cursor, and bounded ENOSPC recovery; no p99 claim.
 
 name: Real Cluster Chaos Soak
 
@@ -28,6 +28,14 @@ on:
       - "formal/edge_*.fizz"
       - "Dockerfile"
       - "docs/testing/worker-failure-kafka-minio-v1.json"
+      - "docs/testing/worker-stale-owner-kafka-minio-v1.json"
+      - "docs/testing/worker-source-ack-gap-kafka-minio-v1.json"
+      - "docs/testing/worker-source-ack-gap-recovery.md"
+      - "docs/testing/worker-sink-cursor-gap-kafka-minio-v1.json"
+      - "docs/testing/worker-state-enospc-kafka-minio-v1.json"
+      - "docs/testing/postgres-cdc-kafka-minio-v1.json"
+      - "docs/testing/postgres-cdc-kafka-minio-v1.md"
+      - "docs/testing/worker-failure-recovery.md"
       - "scripts/release-qualification*"
       - "scripts/run-release-qualification.sh"
       - ".github/workflows/real-cluster-chaos.yml"
@@ -49,7 +57,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.88"
+          toolchain: "1.95"
       - name: Require Docker
         run: docker info
       - name: Test qualification record validation
@@ -58,6 +66,22 @@ jobs:
           cargo test --locked -p rockstream-sim --lib qualification::worker_failure
       - name: Qualify observed worker-failure recovery and corrupted records
         run: bash scripts/run-release-qualification.sh --suite recovery --output target/real-cluster-chaos/qualification.json
+      - name: Reject stale-owner writes, ACKs, and frontier reports
+        env:
+          ROCKSTREAM_CHAOS_ARTIFACT_DIR: ${{ github.workspace }}/target/real-cluster-chaos/stale-owner
+        run: cargo test --locked -p rockstream-sim --features simulation,docker_tests --test real_cluster_chaos_soak_tests stale_worker_write_and_frontier_report_are_rejected_after_reassignment -- --exact --test-threads=1
+      - name: Prove real-process source acknowledgment gap recovery
+        run: cargo test --locked -p rockstream-sim --features simulation,docker_tests --test real_cluster_chaos_soak_tests source_ack_gap_recovery_from_kafka_and_minio -- --exact
+      - name: Prove real-process Kafka sink commit and MinIO cursor gap recovery
+        run: cargo test --locked -p rockstream-sim --features simulation,docker_tests --test real_cluster_chaos_soak_tests sink_transaction_cursor_gap_recovers_exactly_once -- --exact
+      - name: Prove bounded MinIO ENOSPC withholds Kafka source ACK and recovers
+        env:
+          ROCKSTREAM_CHAOS_ARTIFACT_DIR: ${{ github.workspace }}/target/real-cluster-chaos
+        run: cargo test --locked -p rockstream-sim --features simulation,docker_tests --test real_cluster_chaos_soak_tests worker_state_enospc_withholds_source_ack_and_recovers_exactly -- --exact --test-threads=1
+      - name: Prove real PostgreSQL CDC slot ACK recovery into Kafka
+        env:
+          ROCKSTREAM_CHAOS_ARTIFACT_DIR: ${{ github.workspace }}/target/real-cluster-chaos/postgres-cdc
+        run: cargo test --locked -p rockstream-sim --features simulation,docker_tests --test real_postgres_cdc_chaos_tests postgres_cdc_real_process_ack_gap_recovers_to_kafka -- --exact --test-threads=1
       - name: Upload real-cluster chaos artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -67,4 +91,8 @@ jobs:
           if-no-files-found: error
       - name: Append chaos summary to job summary
         if: always()
-        run: cat target/real-cluster-chaos/recovery-*/real-cluster-chaos-summary.md >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          for summary in target/real-cluster-chaos/recovery-*/real-cluster-chaos-summary.md; do if [ -f "$summary" ]; then cat "$summary" >> "$GITHUB_STEP_SUMMARY"; fi; done
+          if [ -f target/real-cluster-chaos/stale-owner/stale-owner-summary.md ]; then cat target/real-cluster-chaos/stale-owner/stale-owner-summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+          for summary in target/real-cluster-chaos/sink-cursor-gap-*/sink-cursor-gap-summary.md; do if [ -f "$summary" ]; then cat "$summary" >> "$GITHUB_STEP_SUMMARY"; fi; done
+          for summary in target/real-cluster-chaos/worker-state-enospc-*/worker-state-enospc-summary.md; do if [ -f "$summary" ]; then cat "$summary" >> "$GITHUB_STEP_SUMMARY"; fi; done

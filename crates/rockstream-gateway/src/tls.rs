@@ -15,6 +15,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
 use tokio_rustls::TlsAcceptor;
 
 use crate::server::MAX_CONNECTIONS;
@@ -70,9 +71,15 @@ fn read_path(path: &Path) -> Result<Vec<u8>, GatewayTlsError> {
 /// Load a PEM-encoded certificate chain from `path`.
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, GatewayTlsError> {
     let bytes = read_path(path)?;
-    rustls_pemfile::certs(&mut bytes.as_slice())
+    let certs = rustls_pemfile::certs(&mut bytes.as_slice())
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| GatewayTlsError::Parse(format!("invalid certificate PEM in {path:?}: {e}")))
+        .map_err(|e| GatewayTlsError::Parse(format!("invalid certificate PEM in {path:?}: {e}")))?;
+    if certs.is_empty() {
+        return Err(GatewayTlsError::Parse(format!(
+            "no certificates found in {path:?}"
+        )));
+    }
+    Ok(certs)
 }
 
 /// Load a single PEM-encoded private key from `path`.
@@ -103,8 +110,17 @@ pub fn build_tls_acceptor(
     key_path: &Path,
     ca_cert_path: Option<&Path>,
 ) -> Result<Arc<TlsAcceptor>, GatewayTlsError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = load_certs(cert_path)?;
     let key = load_private_key(key_path)?;
+    rockstream_types::tls::validate_server_certificate(&certs[0]).map_err(|error| {
+        GatewayTlsError::Parse(
+            error
+                .strip_prefix("RS-2411: ")
+                .unwrap_or(&error)
+                .to_string(),
+        )
+    })?;
 
     let config = if let Some(ca_path) = ca_cert_path {
         let ca_certs = load_certs(ca_path)?;
@@ -143,7 +159,13 @@ pub fn build_tls_acceptor(
 /// Bound: `MAX_CONNECTIONS` (10_000), the same cap the existing
 /// `cancellation_registry` already enforces — one entry per live connection.
 /// Fill-level metric: `gateway_mtls_cn_cache_size()`.
-pub static MTLS_CN_BY_PEER_ADDR: LazyLock<DashMap<SocketAddr, String>> =
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMtlsIdentity {
+    pub common_name: String,
+    pub certificate_sha256: [u8; 32],
+}
+
+pub static MTLS_CN_BY_PEER_ADDR: LazyLock<DashMap<SocketAddr, VerifiedMtlsIdentity>> =
     LazyLock::new(DashMap::new);
 
 /// Current fill level of `MTLS_CN_BY_PEER_ADDR` (gauge metric
@@ -218,7 +240,14 @@ impl ClientCertVerifier for MtlsCnExtractingVerifier {
                         "[RS-2406] mTLS connection cap ({MAX_CONNECTIONS}) reached; handshake rejected. next_steps: Reduce concurrent connections or raise MAX_CONNECTIONS."
                     )));
                 }
-                MTLS_CN_BY_PEER_ADDR.insert(peer_addr, cn);
+                let certificate_sha256 = Sha256::digest(end_entity.as_ref()).into();
+                MTLS_CN_BY_PEER_ADDR.insert(
+                    peer_addr,
+                    VerifiedMtlsIdentity {
+                        common_name: cn,
+                        certificate_sha256,
+                    },
+                );
                 rockstream_types::metrics::set_mtls_cn_cache_size(MTLS_CN_BY_PEER_ADDR.len() as u64);
                 MTLS_CN_RECORDED_TOTAL.fetch_add(1, Ordering::Relaxed);
             }
@@ -259,7 +288,15 @@ pub fn remove_mtls_cn(peer_addr: &SocketAddr) {
 /// Look up the CN recorded for `peer_addr` during the mTLS handshake (called
 /// from `AuthMode::Mtls`'s `on_startup` branch via `client.socket_addr()`).
 pub fn lookup_mtls_cn(peer_addr: &SocketAddr) -> Option<String> {
-    MTLS_CN_BY_PEER_ADDR.get(peer_addr).map(|v| v.clone())
+    MTLS_CN_BY_PEER_ADDR
+        .get(peer_addr)
+        .map(|identity| identity.common_name.clone())
+}
+
+pub fn lookup_mtls_identity(peer_addr: &SocketAddr) -> Option<VerifiedMtlsIdentity> {
+    MTLS_CN_BY_PEER_ADDR
+        .get(peer_addr)
+        .map(|identity| identity.clone())
 }
 
 #[cfg(test)]
@@ -296,5 +333,23 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("RS-2405"));
+    }
+
+    #[test]
+    fn build_tls_acceptor_reports_rs_2405_for_empty_cert_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let cert_path = temp.path().join("empty.pem");
+        std::fs::write(&cert_path, b"").unwrap();
+
+        let err = match build_tls_acceptor(&cert_path, Path::new("/nonexistent/key.pem"), None) {
+            Ok(_) => panic!("empty certificate file must fail without panicking"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "[RS-2405] auth.tls_config_invalid: no certificates found in {cert_path:?}. next_steps: Verify the configured paths point to valid PEM-encoded certificate/key files readable by the gateway process."
+            )
+        );
     }
 }

@@ -16,7 +16,7 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ### `rockstream admin backup`
 
-Point-in-time durable backup operations (create, inspect, verify)
+Create backups through authenticated management; inspect or verify local backup files
 
 Exit codes
 
@@ -30,13 +30,14 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 #### `rockstream admin backup create`
 
-Create a full point-in-time backup
+Create a full point-in-time backup through authenticated management
 
 Options
 
 | Name | Short | Long | Value | Required | Default | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | destination | — | — | DESTINATION | yes | — | — | Destination directory or URI |
+| idempotency_key | — | --idempotency-key | IDEMPOTENCY_KEY | no | — | — | UUID reused to retry or reconcile this management backup operation |
 
 Exit codes
 
@@ -90,7 +91,7 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ### `rockstream admin checkpoint`
 
-Checkpoint administration and manual triggering
+Checkpoint administration (currently unavailable: no authenticated management endpoint)
 
 Exit codes
 
@@ -187,6 +188,7 @@ Options
 | Name | Short | Long | Value | Required | Default | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | control | — | --control | CONTROL | no | — | — | Control service URL |
+| idempotency_key | — | --idempotency-key | IDEMPOTENCY_KEY | no | — | — | UUID reused to retry or reconcile this drain |
 | worker_id | — | --worker-id | WORKER_ID | yes | — | — | Worker ID to drain |
 | yes | -y | --yes | YES | no | — | true, false | Automatically confirm execution without interactive prompt |
 
@@ -209,6 +211,7 @@ Options
 | Name | Short | Long | Value | Required | Default | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | control | — | --control | CONTROL | no | — | — | Control service URL |
+| idempotency_key | — | --idempotency-key | IDEMPOTENCY_KEY | no | — | — | UUID reused to retry or reconcile this migration |
 | shard_id | — | --shard-id | SHARD_ID | yes | — | — | Shard ID to migrate |
 | target_worker | — | --target-worker | TARGET_WORKER | yes | — | — | Target worker ID |
 
@@ -320,7 +323,7 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ### `rockstream admin restore`
 
-Restore a database backup into a clean or authorized destination
+Unavailable until the CLI exposes an authenticated backup-restore endpoint
 
 Options
 
@@ -342,7 +345,7 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ## `rockstream audit`
 
-Audit log inspection commands
+Local audit-history commands are unavailable; use authenticated `SHOW SECURITY AUDIT`
 
 Exit codes
 
@@ -356,7 +359,7 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ### `rockstream audit query`
 
-Query audit log events matching a filter
+Unavailable for local logs; use authenticated `SHOW SECURITY AUDIT`
 
 Options
 
@@ -377,7 +380,7 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ### `rockstream audit tail`
 
-Tail recent audit log events
+Unavailable for local logs; use authenticated `SHOW SECURITY AUDIT`
 
 Options
 
@@ -411,7 +414,7 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ## `rockstream checkpoint`
 
-Checkpoint inspection commands
+Checkpoint commands (currently unavailable: no authenticated management endpoint)
 
 Exit codes
 
@@ -564,6 +567,7 @@ Options
 | Name | Short | Long | Value | Required | Default | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | control | — | --control | CONTROL | no | — | — | Control-plane worker-facing TCP address |
+| idempotency_key | — | --idempotency-key | IDEMPOTENCY_KEY | no | — | — | UUID reused to retry or reconcile this drain |
 | worker_id | — | — | WORKER_ID | yes | — | — | Worker ID to drain |
 | yes | — | --yes | YES | no | — | true, false | Confirm destructive action without interactive prompt |
 
@@ -759,7 +763,7 @@ Options
 | Name | Short | Long | Value | Required | Default | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | keep | — | --keep | KEEP | no | — | true, false | Retain demo storage directory after execution |
-| listen | — | --listen | LISTEN | no | 127.0.0.1:0 | — | PostgreSQL wire gateway listen address |
+| listen | — | --listen | LISTEN | no | 127.0.0.1:0 | — | PostgreSQL wire gateway listen address. With authentication off, non-loopback addresses are rejected with RS-0002 |
 | scenario | — | --scenario | SCENARIO | no | orders | — | Demo scenario to execute (default: orders) |
 | step_delay_ms | — | --step-delay-ms | STEP_DELAY_MS | no | 0 | — | Optional presentation delay in milliseconds between scenario steps (max 5000) |
 | storage | — | --storage | STORAGE | no | — | — | Storage directory for local state and artifacts |
@@ -1436,6 +1440,69 @@ Exit codes
 
 Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
+## `rockstream security`
+
+Offline security administration against the durable catalog
+
+Exit codes
+
+| Code | Title | Description | Error codes |
+| --- | --- | --- | --- |
+| 0 | Success | Command completed successfully without error | RS-0002, RS-0003, RS-0005 |
+| 1 | Execution Error | Runtime failure or operation error during execution | RS-0002, RS-0003, RS-0005 |
+| 2 | Usage Error | Invalid arguments, options, or flags provided to CLI | RS-0002, RS-0003, RS-0005 |
+
+Error codes: `RS-0002`, `RS-0003`, `RS-0005`
+
+### `rockstream security preprovision-admin`
+
+Preprovision the first administrator before opening application listeners
+
+Options
+
+| Name | Short | Long | Value | Required | Default | Values | Description |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| layout | — | --layout | LAYOUT | yes | — | all, gateway | Select `all` for `--role all`, or `gateway` for `--role gateway`/`control` |
+| operation_id | — | --operation-id | OPERATION_ID | yes | — | — | Stable catalog operation ID to reuse if this command must be retried |
+| principal_file | — | --principal-file | PRINCIPAL_FILE | yes | — | — | JSON-serialized SecurityPrincipal containing an enabled interactive cluster administrator |
+| storage | — | --storage | STORAGE | yes | — | — | Node storage directory used by `start --storage` for this deployment |
+| yes | — | --yes | YES | no | — | true, false | Confirm the deployment is stopped and the selected durable store is correct |
+
+Exit codes
+
+| Code | Title | Description | Error codes |
+| --- | --- | --- | --- |
+| 0 | Success | Command completed successfully without error | RS-0002, RS-0003, RS-0005 |
+| 1 | Execution Error | Runtime failure or operation error during execution | RS-0002, RS-0003, RS-0005 |
+| 2 | Usage Error | Invalid arguments, options, or flags provided to CLI | RS-0002, RS-0003, RS-0005 |
+
+Error codes: `RS-0002`, `RS-0003`, `RS-0005`
+
+### `rockstream security recover-admin`
+
+Replace login methods for an existing administrator while the deployment is stopped
+
+Options
+
+| Name | Short | Long | Value | Required | Default | Values | Description |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| layout | — | --layout | LAYOUT | yes | — | all, gateway | Select `all` for `--role all`, or `gateway` for `--role gateway`/`control` |
+| login_methods_file | — | --login-methods-file | LOGIN_METHODS_FILE | yes | — | — | JSON array of replacement `LoginMethod` entries; contains no plaintext password |
+| operation_id | — | --operation-id | OPERATION_ID | yes | — | — | Stable catalog operation ID to reuse if this command must be retried |
+| principal_id | — | --principal-id | PRINCIPAL_ID | yes | — | — | ID of the existing active cluster administrator to recover |
+| storage | — | --storage | STORAGE | yes | — | — | Node storage directory used by `start --storage` for this deployment |
+| yes | — | --yes | YES | no | — | true, false | Confirm the deployment is stopped and the selected durable store is correct |
+
+Exit codes
+
+| Code | Title | Description | Error codes |
+| --- | --- | --- | --- |
+| 0 | Success | Command completed successfully without error | RS-0002, RS-0003, RS-0005 |
+| 1 | Execution Error | Runtime failure or operation error during execution | RS-0002, RS-0003, RS-0005 |
+| 2 | Usage Error | Invalid arguments, options, or flags provided to CLI | RS-0002, RS-0003, RS-0005 |
+
+Error codes: `RS-0002`, `RS-0003`, `RS-0005`
+
 ## `rockstream shard`
 
 Shard inspection commands
@@ -1472,6 +1539,7 @@ Options
 
 | Name | Short | Long | Value | Required | Default | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| idempotency_key | — | --idempotency-key | IDEMPOTENCY_KEY | no | — | — | UUID reused to retry or reconcile this migration |
 | shard_id | — | — | SHARD_ID | yes | — | — | Shard ID |
 | to | — | --to | TO | yes | — | — | Target worker ID |
 | yes | — | --yes | YES | no | — | true, false | Confirm destructive action without interactive prompt |
@@ -1663,10 +1731,10 @@ Options
 
 | Name | Short | Long | Value | Required | Default | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| auth | — | --auth | AUTH | no | off | off, scram, md5, oidc, mtls | Authentication mode |
+| auth | — | --auth | AUTH | no | — | off, scram, md5, oidc, mtls | Authentication mode. `off` is loopback-only; remote listeners require SCRAM, OIDC, or mTLS. SCRAM requires an enabled durable login; OIDC requires an issuer, audience, JWKS URL, and gateway TLS. OIDC accepts RS256 tokens up to 16 KiB and JWKS responses up to 1 MiB and 100 keys. Key cache TTL is at most 60 seconds (honoring shorter issuer lifetimes); fetches time out after 5 seconds and retry transient transport, 429, or server failures once after 250 milliseconds. Expired keys are never used. mTLS requires its gateway credentials; MD5 is rejected. Omitted uses `[auth].mode` |
 | availability_zone | — | --availability-zone | AVAILABILITY_ZONE | no | — | — | Availability zone advertised during worker registration |
 | checkpoint_retention_count | — | --checkpoint-retention-count | CHECKPOINT_RETENTION_COUNT | no | — | — |  |
-| control | — | --control | CONTROL | no | — | — | Control service URL (required for the worker and frontier roles) |
+| control | — | --control | CONTROL | no | — | — | Control service URL (required for the worker, frontier, and compactor roles) |
 | control_bind | — | --control-bind | CONTROL_BIND | no | — | — | Override address worker-facing ControlService binds to |
 | control_shared_storage | — | --control-shared-storage | CONTROL_SHARED_STORAGE | no | — | — | Directory for state shared across control nodes in Raft group |
 | daemon | — | --daemon | DAEMON | no | false | true, false | Run the control role as a daemon |
@@ -1675,7 +1743,7 @@ Options
 | exchange_force_durable | — | --exchange-force-durable | EXCHANGE_FORCE_DURABLE | no | false | true, false |  |
 | exchange_spill_threshold_mb | — | --exchange-spill-threshold-mb | EXCHANGE_SPILL_THRESHOLD_MB | no | — | — |  |
 | host_id | — | --host-id | HOST_ID | no | — | — | Stable same-host identity advertised during worker registration |
-| listen | — | --listen | LISTEN | no | 127.0.0.1:5432 | — | PostgreSQL wire gateway listen address |
+| listen | — | --listen | LISTEN | no | 127.0.0.1:5432 | — | PostgreSQL wire gateway listen address. With authentication off, non-loopback addresses are rejected with RS-0002 |
 | management_addr | — | --management-addr | MANAGEMENT_ADDR | no | — | — | Address the typed management RPC listener binds to |
 | max_exchange_compression_states | — | --max-exchange-compression-states | MAX_EXCHANGE_COMPRESSION_STATES | no | — | — |  |
 | metrics_addr | — | --metrics-addr | METRICS_ADDR | no | — | — | Metrics HTTP server listen address |
@@ -1685,7 +1753,7 @@ Options
 | raft_bootstrap | — | --raft-bootstrap | RAFT_BOOTSTRAP | no | false | true, false | Start an election immediately on boot |
 | raft_node_id | — | --raft-node-id | RAFT_NODE_ID | no | — | — | This node's ID within its Raft group |
 | raft_peers | — | --raft-peers | RAFT_PEERS | no | — | — | Comma-separated list of other control nodes in Raft group |
-| role | — | --role | ROLE | no | all | all, gateway, worker, control | Node role |
+| role | — | --role | ROLE | no | all | all, gateway, worker, control, compactor | Node role |
 | same_host_shm_segment_bytes | — | --same-host-shm-segment-bytes | SAME_HOST_SHM_SEGMENT_BYTES | no | — | — |  |
 | same_host_shm_segments_per_peer | — | --same-host-shm-segments-per-peer | SAME_HOST_SHM_SEGMENTS_PER_PEER | no | — | — |  |
 | shutdown_timeout_secs | — | --shutdown-timeout-secs | SHUTDOWN_TIMEOUT_SECS | no | — | — | Configurable shutdown timeout deadline in seconds (default: 30) |
@@ -1720,7 +1788,63 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ## `rockstream support`
 
-Diagnostic support commands
+Generate actor-bound support artifacts through the authenticated management API
+
+Exit codes
+
+| Code | Title | Description | Error codes |
+| --- | --- | --- | --- |
+| 0 | Success | Command completed successfully without error | RS-0001, RS-1001, RS-1012, RS-1013, RS-2001 |
+| 1 | Execution Error | Runtime failure or operation error during execution | RS-0001, RS-1001, RS-1012, RS-1013, RS-2001 |
+| 2 | Usage Error | Invalid arguments, options, or flags provided to CLI | RS-0001, RS-1001, RS-1012, RS-1013, RS-2001 |
+
+Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
+
+### `rockstream support artifact`
+
+Generate or download an actor-bound management support artifact
+
+Exit codes
+
+| Code | Title | Description | Error codes |
+| --- | --- | --- | --- |
+| 0 | Success | Command completed successfully without error | RS-0001, RS-1001, RS-1012, RS-1013, RS-2001 |
+| 1 | Execution Error | Runtime failure or operation error during execution | RS-0001, RS-1001, RS-1012, RS-1013, RS-2001 |
+| 2 | Usage Error | Invalid arguments, options, or flags provided to CLI | RS-0001, RS-1001, RS-1012, RS-1013, RS-2001 |
+
+Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
+
+#### `rockstream support artifact create`
+
+Generate a sanitized artifact through the authenticated management API
+
+Options
+
+| Name | Short | Long | Value | Required | Default | Values | Description |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| idempotency_key | — | --idempotency-key | IDEMPOTENCY_KEY | no | — | — | Client-generated identity used to retry or reconcile this request |
+| node_id | — | --node-id | NODE_ID | no | — | — | Optional node scope; omit to capture cluster metadata |
+
+Exit codes
+
+| Code | Title | Description | Error codes |
+| --- | --- | --- | --- |
+| 0 | Success | Command completed successfully without error | RS-0001, RS-1001, RS-1012, RS-1013, RS-2001 |
+| 1 | Execution Error | Runtime failure or operation error during execution | RS-0001, RS-1001, RS-1012, RS-1013, RS-2001 |
+| 2 | Usage Error | Invalid arguments, options, or flags provided to CLI | RS-0001, RS-1001, RS-1012, RS-1013, RS-2001 |
+
+Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
+
+#### `rockstream support artifact download`
+
+Download an artifact returned by `support artifact create`
+
+Options
+
+| Name | Short | Long | Value | Required | Default | Values | Description |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| opaque_id | — | — | OPAQUE_ID | yes | — | — | Opaque artifact UUID returned by the management API |
+| out | — | --out | OUT | yes | — | — | Local destination for the downloaded bytes |
 
 Exit codes
 
@@ -1734,7 +1858,7 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ### `rockstream support bundle`
 
-Generate on-demand diagnostic support bundle
+Unavailable without authenticated support authorization; use `support artifact create`
 
 Options
 
@@ -1756,7 +1880,7 @@ Error codes: `RS-0001`, `RS-1001`, `RS-1012`, `RS-1013`, `RS-2001`
 
 ### `rockstream support diagnose`
 
-Look up one runtime diagnostic and write its support bundle
+Unavailable without authenticated diagnostic authorization; use `support artifact create`
 
 Options
 

@@ -1,6 +1,13 @@
 # RockStream Metrics Reference
  
 RockStream exports OpenMetrics / Prometheus metrics over HTTP via the `--metrics-addr` endpoint or gateway `/metrics` handler.
+
+## Authentication Cache Metrics
+
+| Metric | Type | Unit | Description |
+|---|---|---|---|
+| `jwks_cache_size` | Gauge | keys | Total usable RS256 signing keys across active gateway issuer caches; expired or dropped caches contribute zero. Each issuer cache holds at most 100 keys. |
+| `jwks_refresh_waiters` | Gauge | requests | OIDC verification requests waiting behind an issuer's single in-flight JWKS refresh, aggregated across issuers; at most 64 waiters per issuer, with overflow rejected. |
  
 ## Freshness Lag & Attributable Stage Lag Metrics
  

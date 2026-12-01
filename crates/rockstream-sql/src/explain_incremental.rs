@@ -9,9 +9,11 @@
 //! actual shard frontiers, throughput, and arrangement sizes) is deferred to
 //! v0.9 when the runtime has a running pipeline to query.
 
+use std::collections::HashMap;
+
 use rockstream_plan::{AggregateFunc, PlanNode};
 use rockstream_types::explain::{
-    ArrangementSharingInfo, OperatorStats, ShardInfo, ViewEngineFacts,
+    ArrangementSharingInfo, IdentifiedOperatorStats, OperatorStats, ShardInfo, ViewEngineFacts,
 };
 use rockstream_types::ids::OperatorId;
 use rockstream_types::laws::weight_add::WEIGHT_ADD_ID;
@@ -32,6 +34,49 @@ pub fn explain_incremental(plan: &PlanNode) -> String {
             .map(|line| line.base_line.clone())
             .collect::<Vec<_>>(),
     )
+}
+
+/// Render a [`crate::distribution::DistributedPlan`] as an `EXPLAIN INCREMENTAL`
+/// block showing the real deployed graph: partition keys, network exchanges,
+/// worker placement, estimated state, and expected shuffle.
+pub fn explain_incremental_distributed(
+    distributed: &crate::distribution::DistributedPlan,
+) -> String {
+    let lines = collect_plan_lines(&distributed.plan);
+    let mut rendered = Vec::with_capacity(lines.len() + 6);
+    rendered.push(format!(
+        "distributed_plan: shards={} output_partition_key={:?} partial_aggregations={} estimated_state_bytes={} expected_shuffle_bytes={}",
+        distributed.shard_count,
+        distributed.output_annotation.partition_key,
+        distributed.partial_aggregation_count,
+        distributed.estimated_state_bytes,
+        distributed.expected_shuffle_bytes,
+    ));
+    if !distributed.worker_placements.is_empty() {
+        let placement_summary = distributed
+            .worker_placements
+            .iter()
+            .map(|p| {
+                let shards = p
+                    .shard_ids
+                    .iter()
+                    .map(|id| format!("shard-{id}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("worker-{}@{}[{}]", p.worker_id, p.address, shards)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        rendered.push(format!("worker_placement: {placement_summary}"));
+    }
+    for (idx, ex) in distributed.exchanges.iter().enumerate() {
+        rendered.push(format!(
+            "exchange[{idx}]: kind={:?} partition_key={:?} expected_shuffle_bytes={} reason={}",
+            ex.kind, ex.partition_key, ex.expected_shuffle_bytes, ex.reason
+        ));
+    }
+    rendered.extend(lines.into_iter().map(|line| line.base_line));
+    format_explain_block(&rendered)
 }
 
 pub fn explain_incremental_verbose(
@@ -83,28 +128,47 @@ pub fn explain_incremental_verbose(
     format_explain_block(&rendered)
 }
 
-pub fn explain_incremental_analyze(plan: &PlanNode, stats: &[OperatorStats]) -> String {
+pub fn explain_incremental_analyze(plan: &PlanNode, _stats: &[OperatorStats]) -> String {
     let lines = collect_plan_lines(plan);
-    let rendered = lines
-        .iter()
-        .enumerate()
-        .map(|(idx, line)| {
-            if let Some(stat) = stats.get(idx) {
-                format!(
-                    "{}  [rows/s={:.0} state_reads={} rmw_ratio={:.2} p99={:.1}ms dlq_entries={}]",
-                    line.base_line,
-                    stat.rows_per_s,
-                    stat.state_reads,
-                    stat.rmw_ratio,
-                    stat.p99_latency_ms,
-                    stat.dlq_entries
-                )
-            } else {
-                line.base_line.clone()
-            }
-        })
-        .collect::<Vec<_>>();
-    format_explain_block(&rendered)
+    let mut rendered = vec![
+        "Live worker statistics unavailable (operator identities were not supplied)".to_string(),
+    ];
+    rendered.extend(lines.iter().map(|line| line.base_line.clone()));
+    format_explain_analyze_block(&rendered)
+}
+
+pub fn explain_incremental_analyze_for_operators(
+    view_name: &str,
+    operators: &[(Option<OperatorId>, &str, &str)],
+    stats: &[IdentifiedOperatorStats],
+    available: bool,
+) -> String {
+    let stats_by_id: HashMap<_, _> = stats.iter().map(|stat| (stat.operator_id, stat)).collect();
+    let mut rendered = vec![format!("View[{view_name}]")];
+    if !available {
+        rendered.push("Live worker statistics unavailable".to_string());
+    }
+    for (operator_id, kind, details) in operators {
+        let identity = operator_id
+            .as_ref()
+            .map(|id| format!("{kind}[op={}]", id.0))
+            .unwrap_or_else(|| (*kind).to_string());
+        let line = format!("  {identity} {details}");
+        let Some(stat) = operator_id.as_ref().and_then(|id| stats_by_id.get(id)) else {
+            rendered.push(format!("{line}  [statistics unavailable]"));
+            continue;
+        };
+        let stat = &stat.stats;
+        rendered.push(format!(
+            "{line}  [rows/s={:.0} state_reads={} rmw_ratio={:.2} p99={:.1}ms dlq_entries={}]",
+            stat.rows_per_s,
+            stat.state_reads,
+            stat.rmw_ratio,
+            stat.p99_latency_ms,
+            stat.dlq_entries
+        ));
+    }
+    format_explain_analyze_block(&rendered)
 }
 
 pub fn explain_incremental_with_arrangements(
@@ -203,7 +267,15 @@ fn collect_plan_lines(plan: &PlanNode) -> Vec<PlanExplainLine> {
 }
 
 fn format_explain_block(lines: &[String]) -> String {
-    let mut out = String::from("EXPLAIN INCREMENTAL\n");
+    format_explain_block_with_header("EXPLAIN INCREMENTAL", lines)
+}
+
+fn format_explain_analyze_block(lines: &[String]) -> String {
+    format_explain_block_with_header("EXPLAIN INCREMENTAL ANALYZE", lines)
+}
+
+fn format_explain_block_with_header(header: &str, lines: &[String]) -> String {
+    let mut out = format!("{header}\n");
     out.push_str("──────────────────────────────────────────────────────\n");
     for line in lines {
         out.push_str(line);
@@ -300,10 +372,25 @@ fn render_node(plan: &PlanNode, depth: usize, lines: &mut Vec<PlanExplainLine>) 
             }
         }
 
-        PlanNode::Exchange { child, kind } => {
+        PlanNode::Exchange {
+            child,
+            kind,
+            partition_key,
+        } => {
             render_node(child, depth + 1, lines);
+            let detail = match kind {
+                rockstream_plan::ExchangeKind::Loopback => "loopback (single-shard)".to_owned(),
+                rockstream_plan::ExchangeKind::Hash => {
+                    format!("network_hash partition_key={partition_key:?}")
+                }
+                rockstream_plan::ExchangeKind::Broadcast => "network_broadcast".to_owned(),
+                rockstream_plan::ExchangeKind::Single => "network_gather (single)".to_owned(),
+                rockstream_plan::ExchangeKind::Range => {
+                    format!("network_range partition_key={partition_key:?}")
+                }
+            };
             lines.push(PlanExplainLine {
-                base_line: format!("{indent}  Exchange[{kind:?}]  loopback (single-shard)"),
+                base_line: format!("{indent}  Exchange[{kind:?}]  {detail}"),
                 metric_key: None,
                 combiner_enabled: false,
             });
@@ -488,6 +575,64 @@ fn render_node(plan: &PlanNode, depth: usize, lines: &mut Vec<PlanExplainLine>) 
 mod tests {
     use super::*;
     use rockstream_plan::{AggregateExpr, AggregateFunc, ExchangeKind, Expr, PlanNode};
+
+    #[test]
+    fn analyze_matches_reordered_stats_by_operator_id() {
+        let text = explain_incremental_analyze_for_operators(
+            "orders_view",
+            &[
+                (Some(OperatorId(11)), "Join", "INNER JOIN"),
+                (Some(OperatorId(22)), "Aggregate", "SUM(amount)"),
+            ],
+            &[
+                IdentifiedOperatorStats {
+                    operator_id: OperatorId(22),
+                    stats: OperatorStats {
+                        rows_per_s: 22.4,
+                        state_reads: 220,
+                        rmw_ratio: 0.22,
+                        p99_latency_ms: 2.2,
+                        dlq_entries: 2,
+                    },
+                    rmw_avoided: 78,
+                    rmw_required: 22,
+                },
+                IdentifiedOperatorStats {
+                    operator_id: OperatorId(11),
+                    stats: OperatorStats {
+                        rows_per_s: 11.4,
+                        state_reads: 110,
+                        rmw_ratio: 0.11,
+                        p99_latency_ms: 1.1,
+                        dlq_entries: 1,
+                    },
+                    rmw_avoided: 89,
+                    rmw_required: 11,
+                },
+            ],
+            true,
+        );
+
+        assert_eq!(
+            text,
+            "EXPLAIN INCREMENTAL ANALYZE\n──────────────────────────────────────────────────────\nView[orders_view]\n  Join[op=11] INNER JOIN  [rows/s=11 state_reads=110 rmw_ratio=0.11 p99=1.1ms dlq_entries=1]\n  Aggregate[op=22] SUM(amount)  [rows/s=22 state_reads=220 rmw_ratio=0.22 p99=2.2ms dlq_entries=2]\n"
+        );
+    }
+
+    #[test]
+    fn analyze_marks_missing_worker_stats_unavailable() {
+        let text = explain_incremental_analyze_for_operators(
+            "orders_view",
+            &[(Some(OperatorId(11)), "Aggregate", "SUM(amount)")],
+            &[],
+            false,
+        );
+
+        assert_eq!(
+            text,
+            "EXPLAIN INCREMENTAL ANALYZE\n──────────────────────────────────────────────────────\nView[orders_view]\nLive worker statistics unavailable\n  Aggregate[op=11] SUM(amount)  [statistics unavailable]\n"
+        );
+    }
 
     #[test]
     fn explain_source_shows_stateless() {
@@ -739,6 +884,7 @@ mod tests {
             k: 10,
             rank_col: 2,
             partition_by: vec![0],
+            order_by: vec![],
         };
         let text = explain_incremental(&plan);
         assert!(text.contains("TopK"), "text: {text}");
@@ -753,6 +899,7 @@ mod tests {
 
         let plan = PlanNode::Exchange {
             kind: ExchangeKind::Hash,
+            partition_key: vec![0],
             child: Box::new(PlanNode::Aggregate {
                 input: Box::new(PlanNode::InnerJoin {
                     left: Box::new(PlanNode::Source {
@@ -830,6 +977,7 @@ mod tests {
     fn explain_exchange_shows_loopback() {
         let plan = PlanNode::Exchange {
             kind: ExchangeKind::Loopback,
+            partition_key: vec![],
             child: Box::new(PlanNode::Source {
                 name: "t".to_string(),
             }),

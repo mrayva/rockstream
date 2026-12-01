@@ -6,7 +6,8 @@ service ShuffleService {
   // A bidirectional stream to send and receive shuffle batches.
   // Multiplexes batches for all active exchanges and shards.
   rpc ShuffleStream(stream ShuffleFrame) returns (stream ShuffleAck);
-  // v0.67 Direct data plane exchange frame stream.
+  // Retained for wire compatibility. The runtime returns UNIMPLEMENTED because
+  // no execution handler is connected; use ShuffleStream for worker shuffle delivery.
   rpc ExchangeStream(stream ExchangeFrame) returns (stream ExchangeAck);
 }
 
@@ -27,6 +28,8 @@ message ShuffleAck {
   uint64 epoch = 4;
   uint64 seq = 5;
   uint32 credit_grant = 6; // Additional credit granted to the sender
+  // Bounded response to authenticated owned commands (routing journal / partials).
+  bytes owned_result = 7;
 }
 
 message ExchangeFrame {

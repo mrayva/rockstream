@@ -5,8 +5,10 @@ import copy
 import contextlib
 import importlib.util
 import io
+import os
 import json
 import re
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -22,6 +24,33 @@ POLICY = json.loads((ROOT / "scripts/ci-test-matrix.json").read_text())
 
 
 class GateSelfTests(unittest.TestCase):
+    def test_failure_summary_identifies_cases_without_captured_output(self):
+        result = {
+            "job": "pr-gateway-components", "revision": "candidate",
+            "targets": [
+                {"package": "rockstream-gateway", "kind": "test", "name": "connector_removal_tests",
+                 "status": "failed", "tests": [
+                    {"id": "rockstream-gateway::test/connector_removal_tests::removes_connector",
+                     "outcome": "failed", "reason": "do-not-copy-raw-output"},
+                    {"id": "passing", "outcome": "passed", "reason": None},
+                 ]},
+                {"package": "rockstream-gateway", "kind": "lib", "name": "rockstream_gateway",
+                 "status": "blocked", "tests": [], "reason": "do-not-copy-raw-output"},
+            ],
+        }
+        self.assertEqual(gate.failure_summary(result), "\n".join([
+            "### CI test accounting failed", "",
+            'Job: `"pr-gateway-components"`', 'Revision: `"candidate"`', "",
+            "Reproduce the accounted job from the same candidate checkout:", "",
+            "    python3 scripts/ci-test-inventory.py run --job pr-gateway-components", "",
+            "Failed or blocked targets: 2; failed, skipped or unrun cases: 1.", "",
+            '- `"rockstream-gateway/test:connector_removal_tests"` — failed',
+            '- `"rockstream-gateway/lib:rockstream_gateway"` — blocked',
+            '- `"rockstream-gateway::test/connector_removal_tests::removes_connector"` — failed',
+            "", "See the uploaded CI test-accounting JSON for exact case reasons and captured "
+            "assertion output, where available. Raw output is not copied into this summary.", "",
+        ]))
+
     def test_gateway_conformance_feature_and_target_matrix(self):
         manifest = tomllib.loads((ROOT / "crates/rockstream-gateway/Cargo.toml").read_text())
         self.assertEqual(manifest["features"], {"testcontainers": []})
@@ -32,6 +61,7 @@ class GateSelfTests(unittest.TestCase):
                 "auth_scram_tests", "gateway_dml_tests", "gateway_extended_query_tests",
                 "gateway_integration_tests", "gateway_proof_tests", "golden_wire_tests",
                 "listen_notify_tests", "transaction_savepoint_tests",
+                "v072_durable_subscription_publication_tests",
             )
         ])
 
@@ -143,6 +173,31 @@ class GateSelfTests(unittest.TestCase):
         self.assertEqual([t["outcome"] for t in tests], ["limitation", "passed"])
         self.assertEqual(passed, 1)
 
+    def test_post_ack_block_crash_case_is_qualified_outside_package_shard(self):
+        target = {"package": "rockstream-storage", "kind": "test", "name": "enospc_recovery_tests"}
+        case = "dm_log_writes_replays_the_exact_post_ack_epoch"
+        ordinary_case = "enospc_withholds_ack_and_recovers_a_complete_epoch"
+        cid = gate.case_id(**target, case=case)
+        ordinary_cid = gate.case_id(**target, case=ordinary_case)
+        reason = (
+            "Requires Linux root and dm-log-writes device-mapper support; the dedicated "
+            "post-ack-block-crash workflow runs this ignored case and captures source-bound "
+            "recovery evidence, so the ordinary package shard does not execute it."
+        )
+        self.assertEqual(POLICY["known_limitations"][cid], reason)
+        tests, errors, passed = gate.observed_results(
+            target, [case, ordinary_case], [
+                {"type": "test", "name": case, "event": "ignored"},
+                {"type": "test", "name": ordinary_case, "event": "ok"},
+            ], POLICY["known_limitations"],
+        )
+        self.assertEqual((tests, errors, passed), (
+            [
+                {"id": cid, "outcome": "limitation", "reason": reason},
+                {"id": ordinary_cid, "outcome": "passed", "reason": None},
+            ], [], 1,
+        ))
+
     def test_empty_selection_with_only_waiver(self):
         cid = gate.case_id("rockstream-sim", "test", "chaos_tests", "old_case")
         events = [{"type": "test", "name": "old_case", "event": "ignored"}]
@@ -170,6 +225,80 @@ class GateSelfTests(unittest.TestCase):
             self.assertEqual(len(target_list), len(set(target_list)))
         self.assertIn("dst_fuzz_harness", POLICY["sim_groups"]["nightly-seeds"])
         self.assertIn("rolling_upgrade_tests", POLICY["sim_groups"]["release-docker"])
+
+    def test_traced_gateway_runner_preserves_terminal_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = ("import json; print(json.dumps({'type':'test', 'event':'started', "
+                      "'name':'complete_case'}), flush=True); "
+                      "print(json.dumps({'type':'test', 'event':'ok', "
+                      "'name':'complete_case'}), flush=True)")
+            env = dict(os.environ, ROCKSTREAM_CI_TRACE_TESTS="1")
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                result = gate.run_cmd(
+                    [sys.executable, "-c", script, "-Z"], Path(tmp), env,
+                )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                [e["event"] for e in gate.parse_events(result.stdout)],
+                ["started", "ok"],
+            )
+            self.assertIn("CI libtest started: complete_case", log.getvalue())
+
+    def test_traced_gateway_runner_timeout_fails_closed_and_names_stuck_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = ("import json, time; print(json.dumps({'type':'test', 'event':'started', "
+                      "'name':'blocked_case'}), flush=True); time.sleep(30)")
+            env = dict(os.environ, ROCKSTREAM_CI_TRACE_TESTS="1")
+            with patch.object(gate, "MAX_GATEWAY_HARNESS_SECONDS", 5.0), \
+                 contextlib.redirect_stdout(io.StringIO()) as log:
+                result = gate.run_cmd(
+                    [sys.executable, "-c", script, "-Z"], Path(tmp), env,
+                )
+            self.assertEqual(result.returncode, 124)
+            self.assertIn("blocked_case", result.stderr)
+            self.assertIn("CI libtest timeout", log.getvalue())
+            results, errors, passed = gate.observed_results(
+                self.target, ["blocked_case"], gate.parse_events(result.stdout), {},
+            )
+            self.assertEqual(passed, 0)
+            self.assertTrue(any("missing terminal execution event" in error for error in errors))
+            self.assertEqual(results[0]["outcome"], "not_run")
+
+    def test_traced_gateway_cargo_build_keeps_cargo_json_and_reports_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cargo = Path(tmp) / "cargo"
+            fake_cargo.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "print(json.dumps({'reason':'compiler-artifact', 'executable':'test-binary'}), flush=True)\n"
+                "print('Compiling gateway test bins', file=sys.stderr, flush=True)\n"
+            )
+            fake_cargo.chmod(0o755)
+            env = dict(os.environ, ROCKSTREAM_CI_TRACE_TESTS="1")
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                result = gate.run_cmd([str(fake_cargo), "test", "--no-run"], Path(tmp), env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["reason"], "compiler-artifact")
+            self.assertIn("Compiling gateway test bins", log.getvalue())
+
+    def test_traced_gateway_cargo_build_timeout_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cargo = Path(tmp) / "cargo"
+            fake_cargo.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys, time\n"
+                "print('Compiling stuck gateway test', file=sys.stderr, flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            fake_cargo.chmod(0o755)
+            env = dict(os.environ, ROCKSTREAM_CI_TRACE_TESTS="1")
+            with patch.object(gate, "MAX_GATEWAY_BUILD_SECONDS", 5.0), \
+                 contextlib.redirect_stdout(io.StringIO()) as log:
+                result = gate.run_cmd([str(fake_cargo), "test", "--no-run"], Path(tmp), env)
+            self.assertEqual(result.returncode, 124)
+            self.assertIn("CI cargo build exceeded", result.stderr)
+            self.assertIn("Compiling stuck gateway test", log.getvalue())
+            self.assertIn("CI cargo build timeout", log.getvalue())
 
     def test_results_parser(self):
         raw = '{"type":"test","event":"ok","name":"a"}\nnot json\n{"type":"suite","event":"ok"}\n'

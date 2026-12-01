@@ -3,7 +3,8 @@
 use rockstream_control::audit::FileAuditLog;
 use rockstream_control::kek::EnvKekProvider;
 use rockstream_control::secret_store::SecretStore;
-use rockstream_types::secret::SecretType;
+use rockstream_storage::catalog::DurableCatalogStore;
+use rockstream_types::secret::{SecretType, MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES};
 use slatedb::Db;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -108,6 +109,7 @@ async fn test_secrets_lifecycle_in_memory_and_audit() {
     // 7. Dependency check: Add reference, try to drop -> fails with RS-2426
     store
         .add_reference(ns, "pg_cdc_creds", "source_pg_cdc_1")
+        .await
         .unwrap();
     let in_use_drop = store.drop_secret(ns, "pg_cdc_creds", "admin_user").await;
     assert!(in_use_drop.is_err());
@@ -118,7 +120,10 @@ async fn test_secrets_lifecycle_in_memory_and_audit() {
     );
 
     // Remove reference and drop succeeds
-    store.remove_reference(ns, "pg_cdc_creds", "source_pg_cdc_1");
+    store
+        .remove_reference(ns, "pg_cdc_creds", "source_pg_cdc_1")
+        .await
+        .unwrap();
     store
         .drop_secret(ns, "pg_cdc_creds", "admin_user")
         .await
@@ -151,7 +156,12 @@ async fn test_secrets_lifecycle_slatedb_persistence() {
     let db = open_test_slatedb(&dir).await;
 
     let kek_provider = Arc::new(EnvKekProvider::from_passphrase("slatedb-kek-v1"));
-    let store = SecretStore::new(Some(db.clone()), kek_provider.clone());
+    let audit_catalog = Arc::new(DurableCatalogStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        "secret-lifecycle-test",
+    ));
+    let store = SecretStore::new(Some(db.clone()), kek_provider.clone())
+        .with_security_audit_catalog(audit_catalog);
 
     let ns = 42u128;
     let mut payload1 = HashMap::new();
@@ -209,12 +219,20 @@ async fn test_secrets_lifecycle_slatedb_persistence() {
 
     // Issue worker token
     let token = store
-        .issue_worker_token(ns, "kafka_source_secret", "worker_node_1", 300, "root")
+        .issue_worker_token(
+            ns,
+            rockstream_types::ids::WorkloadId(7),
+            "kafka_source_secret",
+            "worker_node_1",
+            300,
+            "root",
+        )
         .await
         .unwrap();
     assert_eq!(token.secret_name, "kafka_source_secret");
     assert_eq!(token.worker_identity, "worker_node_1");
-    assert!(!token.is_expired(token.issued_at + 100));
+    assert!(!token.is_expired(token.issued_at + 59));
+    assert!(token.is_expired(token.issued_at + 60));
 
     // Point-delete one secret
     store
@@ -225,4 +243,114 @@ async fn test_secrets_lifecycle_slatedb_persistence() {
     let remaining = store.list_secrets(ns).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].name, "kafka_source_secret");
+}
+
+#[tokio::test]
+async fn test_secret_references_survive_store_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db = open_test_slatedb(&dir).await;
+    let kek_provider = Arc::new(EnvKekProvider::from_passphrase("reference-persistence-kek"));
+    let store = SecretStore::new(Some(db.clone()), kek_provider.clone());
+    let ns = 84u128;
+    store
+        .create_secret(
+            ns,
+            "orders_secret",
+            SecretType::BearerToken,
+            HashMap::from([("token".to_string(), "token-value".to_string())]),
+            "root",
+        )
+        .await
+        .unwrap();
+    store
+        .add_reference(ns, "orders_secret", "orders_sink")
+        .await
+        .unwrap();
+
+    drop(store);
+    Arc::try_unwrap(db).ok().unwrap().close().await.unwrap();
+
+    let reopened_db = open_test_slatedb(&dir).await;
+    let reopened = SecretStore::new(Some(reopened_db), kek_provider);
+    assert_eq!(
+        reopened.get_references(ns, "orders_secret").await.unwrap(),
+        vec!["orders_sink".to_string()]
+    );
+    assert_eq!(
+        reopened
+            .drop_secret(ns, "orders_secret", "root")
+            .await
+            .unwrap_err()
+            .to_string(),
+        "[RS-2426] secret.in_use_by_source_or_sink: secret 'orders_secret' is in use by sources/sinks [orders_sink]. Next steps: drop or alter referencing sources and sinks before dropping the secret."
+    );
+    reopened
+        .remove_reference(ns, "orders_secret", "orders_sink")
+        .await
+        .unwrap();
+    reopened
+        .drop_secret(ns, "orders_secret", "root")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn worker_secret_payload_limit_accepts_exact_bound_and_rejects_overflow() {
+    let store = SecretStore::new(
+        None,
+        Arc::new(EnvKekProvider::from_passphrase("secret-payload-limit-kek")),
+    );
+    let empty_payload = HashMap::from([("credential".to_owned(), String::new())]);
+    let empty_payload_bytes = serde_json::to_vec(&empty_payload).unwrap().len();
+    let exact_payload = HashMap::from([(
+        "credential".to_owned(),
+        "x".repeat(MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES - empty_payload_bytes),
+    )]);
+    assert_eq!(
+        serde_json::to_vec(&exact_payload).unwrap().len(),
+        MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES
+    );
+
+    store
+        .create_secret(
+            0,
+            "bounded",
+            SecretType::BearerToken,
+            exact_payload.clone(),
+            "test",
+        )
+        .await
+        .unwrap();
+    let token = store
+        .issue_worker_token(
+            0,
+            rockstream_types::ids::WorkloadId(17),
+            "bounded",
+            "worker-7",
+            60,
+            "test",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        token.encrypted_payload.len(),
+        MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES + 16
+    );
+
+    let oversized_payload = HashMap::from([(
+        "credential".to_owned(),
+        "x".repeat(MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES - empty_payload_bytes + 1),
+    )]);
+    let error = store
+        .alter_secret(0, "bounded", oversized_payload, "test")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "[RS-3601] secret.capacity_exceeded: secret payload exceeds 1048576 serialized bytes. Next steps: remove unused secrets or references, then retry."
+    );
+    assert_eq!(
+        store.get_secret(0, "bounded").await.unwrap().payload,
+        exact_payload
+    );
 }

@@ -655,6 +655,32 @@ pub fn lower_predicate(expr: &SpExpr) -> Result<DmlPredicate, SqlError> {
 
 // ─── Depth and Size Boundary Checks ──────────────────────────────────────────
 
+/// Reject excessive parenthesis nesting before a parser can recurse on it.
+pub fn validate_sql_parenthesis_depth(sql: &str) -> Result<(), SqlError> {
+    let mut paren_depth = 0usize;
+    let mut in_single_quote = false;
+    for ch in sql.chars() {
+        match ch {
+            '\'' => in_single_quote = !in_single_quote,
+            '(' if !in_single_quote => {
+                paren_depth += 1;
+                if paren_depth > MAX_EXPR_DEPTH {
+                    return Err(SqlError::ParseError {
+                        message: format!(
+                            "[RS-1012] Expression depth limit exceeded (maximum allowed is {MAX_EXPR_DEPTH})"
+                        ),
+                    });
+                }
+            }
+            ')' if !in_single_quote => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Recursively check that expression depth does not exceed `max_depth`.
 pub fn check_expr_depth(expr: &SpExpr, depth: usize, max_depth: usize) -> Result<(), SqlError> {
     if depth > max_depth {
@@ -706,15 +732,21 @@ fn extract_object_name(name: &ObjectName) -> String {
 
 fn extract_returning(returning: &Option<Vec<SelectItem>>) -> Option<Vec<String>> {
     returning.as_ref().map(|items| {
-        items
-            .iter()
-            .map(|item| match item {
-                SelectItem::Wildcard(_) => "*".to_string(),
-                SelectItem::UnnamedExpr(expr) => expr.to_string(),
-                SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
-                SelectItem::QualifiedWildcard(prefix, _) => format!("{prefix}.*"),
-            })
-            .collect()
+        let mut columns = Vec::new();
+        for item in items {
+            match item {
+                SelectItem::Wildcard(_) => columns.push("*".to_string()),
+                SelectItem::UnnamedExpr(expr) => columns.push(expr.to_string()),
+                SelectItem::ExprWithAlias { alias, .. } => columns.push(alias.value.clone()),
+                SelectItem::ExprWithAliases { aliases, .. } => {
+                    columns.extend(aliases.iter().map(|alias| alias.value.clone()));
+                }
+                SelectItem::QualifiedWildcard(prefix, _) => {
+                    columns.push(format!("{prefix}.*"));
+                }
+            }
+        }
+        columns
     })
 }
 
@@ -782,27 +814,7 @@ pub fn parse_dml_statement(sql: &str) -> Result<DmlStatement, SqlError> {
     }
 
     // 2. Pre-parse expression nesting depth bound check (protect against stack overflow)
-    let mut paren_depth = 0usize;
-    let mut in_single_quote = false;
-    for ch in sql.chars() {
-        match ch {
-            '\'' => in_single_quote = !in_single_quote,
-            '(' if !in_single_quote => {
-                paren_depth += 1;
-                if paren_depth > MAX_EXPR_DEPTH {
-                    return Err(SqlError::ParseError {
-                        message: format!(
-                            "[RS-1012] Expression depth limit exceeded (maximum allowed is {MAX_EXPR_DEPTH})"
-                        ),
-                    });
-                }
-            }
-            ')' if !in_single_quote => {
-                paren_depth = paren_depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
+    validate_sql_parenthesis_depth(sql)?;
 
     // 3. Parse via sqlparser with PostgreSQL dialect
     let dialect = PostgreSqlDialect {};
@@ -840,16 +852,26 @@ pub fn parse_dml_statement(sql: &str) -> Result<DmlStatement, SqlError> {
                 .next_back()
                 .unwrap_or("")
                 .to_string();
-            let col_names = columns.into_iter().map(|c| c.value).collect();
+            let col_names = columns
+                .into_iter()
+                .map(|column| {
+                    column
+                        .0
+                        .last()
+                        .and_then(|part| part.as_ident())
+                        .map(|ident| ident.value.clone())
+                        .unwrap_or_else(|| column.to_string())
+                })
+                .collect();
 
             let mut values = Vec::new();
             if let Some(query) = source {
                 if let SetExpr::Values(v) = *query.body {
                     for row in v.rows {
-                        for expr in &row {
+                        for expr in &row.content {
                             check_expr_depth(expr, 1, MAX_EXPR_DEPTH)?;
                         }
-                        values.push(row);
+                        values.push(row.content);
                     }
                 } else {
                     return Err(SqlError::UnsupportedPlanNode {

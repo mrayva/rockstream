@@ -20,11 +20,12 @@ spec.loader.exec_module(selection)
 
 class PolicyTests(unittest.TestCase):
     def test_revision_bound_selection_artifact_and_output(self):
-        for event_name in ("pull_request", "workflow_dispatch"):
-            with self.subTest(event_name=event_name), tempfile.TemporaryDirectory() as tmp:
+        for event_name, draft in (("pull_request", False), ("pull_request", True),
+                                  ("workflow_dispatch", True), ("push", False), ("schedule", False)):
+            with self.subTest(event_name=event_name, draft=draft), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 event = root / "event.json"
-                event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}}}))
+                event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}, "draft": draft}}))
                 changed = "docs/implementation-plans/plan.md\0sign-offs/progress.md\0"
                 with patch.dict(os.environ, {"GITHUB_EVENT_NAME": event_name, "GITHUB_EVENT_PATH": str(event),
                                              "GITHUB_SHA": "candidate", "GITHUB_OUTPUT": str(root / "output")}), \
@@ -33,14 +34,17 @@ class PolicyTests(unittest.TestCase):
                      contextlib.chdir(root), contextlib.redirect_stdout(io.StringIO()):
                     selection.main()
                 prose = event_name == "pull_request"
+                deferred = prose and draft
                 lane = "prose" if prose else "full"
                 self.assertEqual(json.loads((root / "target/ci-selection.json").read_text()), {
                     "revision": "candidate", "expensive": not prose, "scope": lane,
+                    "deferred": deferred,
                     "reason": "prose-only PR" if prose else "full qualification required",
                     "paths": ["docs/implementation-plans/plan.md", "sign-offs/progress.md"] if prose else [],
                 })
                 self.assertEqual((root / "output").read_text(),
-                                 f"expensive={str(not prose).lower()}\nscope={lane}\n")
+                                 f"expensive={str(not prose).lower()}\nscope={lane}\n"
+                                 f"deferred={str(deferred).lower()}\n")
                 if prose:
                     self.assertEqual(run.call_args.args,
                                      (["git", "diff", "--name-only", "--no-renames", "-z", "base", "candidate"],))
@@ -53,9 +57,10 @@ class PolicyTests(unittest.TestCase):
         check = blocks["check"]
         dependencies = re.findall(r"^      - ([\w-]+)$", check, re.M)
         self.assertEqual(dependencies, [
-            "ci-policy", "check-quality", "check-tests", "gateway",
+            "ci-policy", "check-quality", "current-stable-compile", "check-tests", "gateway",
             "postgres-differential", "control-plane-ha", "formal-verify",
             "verus-verify", "verus-consumer", "nexmark-regression-gate", "benchmark", "docker-build",
+            "security-release-process",
         ])
         self.assertIn("run: python3 scripts/ci-scope.py check", check)
         self.assertIn("CI_NEEDS: ${{ toJSON(needs) }}", check)
@@ -69,30 +74,116 @@ class PolicyTests(unittest.TestCase):
             self.assertIn("if: needs.ci-policy.outputs.expensive == 'false'", steps[-1])
         for job in ("check-tests", "gateway", "postgres-differential", "formal-verify", "docker-build", "benchmark-suites", "verus-consumer", "verus-qualify"):
             self.assertIn("needs: ci-policy", blocks[job])
-            self.assertIn("if: needs.ci-policy.outputs.scope == 'full'", blocks[job])
+            self.assertIn("if: needs.ci-policy.outputs.deferred == 'false' && "
+                          "needs.ci-policy.outputs.scope == 'full'", blocks[job])
+        self.assertIn("needs: docker-build", blocks["control-plane-ha"])
+
+    def test_draft_admission_wiring(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
+        self.assertIn("types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]",
+                      blocks["pull_request"])
+        self.assertIn("deferred: ${{ steps.select.outputs.deferred }}", blocks["ci-policy"])
+        self.assertIn("    if: always()\n", blocks["check"])
+        self.assertIn("run: python3 scripts/ci-scope.py check", blocks["check"])
+        full = "needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'"
+        all_ready = "needs.ci-policy.outputs.deferred == 'false'"
+        aggregate = "always() && needs.ci-policy.outputs.deferred != 'true'"
+        expected = {
+            **dict.fromkeys(("current-stable-compile", "verus-qualify", "verus-consumer",
+                            "security-release-process", "check-tests", "gateway", "postgres-differential",
+                            "formal-verify", "benchmark-suites", "docker-build"), full),
+            **dict.fromkeys(("check-quality", "nexmark-regression-gate"), all_ready),
+            **dict.fromkeys(("verus-verify",), aggregate),
+            "benchmark": f"{aggregate} && needs.benchmark-suites.result != 'cancelled'",
+        }
+        for job, condition in expected.items():
+            with self.subTest(job=job):
+                self.assertIn(f"    if: {condition}\n", blocks[job])
+        self.assertIn("needs: docker-build", blocks["control-plane-ha"])
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", blocks["release-version-check"])
+
+    def test_invalid_draft_state_fails_before_diff(self):
+        for state in (None, "false", 0):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                event = root / "event.json"
+                event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}, "draft": state}}))
+                with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request",
+                                             "GITHUB_EVENT_PATH": str(event), "GITHUB_SHA": "candidate",
+                                             "GITHUB_OUTPUT": str(root / "output")}), \
+                     patch.object(selection.subprocess, "run") as run, contextlib.chdir(root):
+                    with self.assertRaisesRegex(ValueError, "missing or invalid pull request draft state"):
+                        selection.main()
+                run.assert_not_called()
+                self.assertFalse((root / "output").exists())
+
+    def test_preflight_is_part_of_required_selection_before_expensive_fanout(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
+        policy = blocks["ci-policy"]
+        self.assertIn("if: steps.select.outputs.scope == 'full'", policy)
+        self.assertIn('components: rustfmt', policy)
+        self.assertIn('CI_SCOPE: ${{ steps.select.outputs.scope }}', policy)
+        self.assertIn('run: bash scripts/ci-preflight.sh "$CI_SCOPE"', policy)
+        self.assertLess(policy.index("run: python3 scripts/ci-selection.py"),
+                        policy.index("run: bash scripts/ci-preflight.sh"))
+        self.assertNotIn("continue-on-error", policy)
+        self.assertNotIn("cargo fmt --all --check", blocks["check-quality"])
+        self.assertNotIn("bash scripts/check-documentation.sh", blocks["check-quality"])
+        self.assertNotIn("bash scripts/check-documentation.test.sh", blocks["check-quality"])
+        self.assertIn("bash scripts/ci-preflight.sh full", (ROOT / "Makefile").read_text())
+        for job in ("check-quality", "current-stable-compile", "check-tests", "gateway",
+                    "postgres-differential", "formal-verify", "docker-build",
+                    "benchmark-suites", "verus-consumer", "verus-qualify",
+                    "security-release-process", "nexmark-regression-gate"):
+            with self.subTest(job=job):
+                self.assertIn("needs: ci-policy", blocks[job])
+                self.assertNotIn("if: always()", blocks[job].split("    steps:", 1)[0])
         self.assertIn("needs: docker-build", blocks["control-plane-ha"])
 
     def test_balanced_shards_benchmarks_and_clean_consumer_keep_their_gates(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}",
+            workflow,
+        )
         self.assertEqual(re.findall(r"^          - ([\w-]+)$", blocks["check-tests"], re.M), [
             "workspace", "crates", "sim-unit", "sim-integration", "oracle", "ops",
             "storage-sql", "gateway-components",
         ])
+        self.assertIn('CARGO_INCREMENTAL: "0"', blocks["check-tests"])
+        self.assertIn('CARGO_PROFILE_TEST_DEBUG: "0"', blocks["check-tests"])
         self.assertIn("run: python3 scripts/ci-test-inventory.py run --job pr-${{ matrix.shard }}", blocks["check-tests"])
+        self.assertIn("if: matrix.shard == 'oracle'", blocks["check-tests"])
+        self.assertIn("docker pull apache/kafka-native:3.8.0", blocks["check-tests"])
+        self.assertIn("for attempt in 1 2 3 4 5; do", blocks["check-tests"])
+        self.assertIn('if [ "$attempt" -eq 5 ]; then', blocks["check-tests"])
         self.assertIn("suite: [ops, storage, runtime, control]", blocks["benchmark-suites"])
         self.assertIn("fail-fast: false", blocks["benchmark-suites"])
         self.assertIn('run: bash scripts/run-benchmark-gate.sh "${{ matrix.suite }}"', blocks["benchmark-suites"])
         self.assertIn("name: Performance-regression gate (ops/storage/runtime/control)", blocks["benchmark"])
-        self.assertIn("needs: [ci-policy, benchmark-suites]\n    if: always()", blocks["benchmark"])
+        self.assertIn("needs: [ci-policy, benchmark-suites]", blocks["benchmark"])
+        self.assertIn(
+            "if: always() && needs.ci-policy.outputs.deferred != 'true' "
+            "&& needs.benchmark-suites.result != 'cancelled'",
+            blocks["benchmark"],
+        )
         self.assertIn("run: python3 scripts/ci-scope.py check-benchmarks", blocks["benchmark"])
         self.assertIn("CI_NEEDS: ${{ toJSON(needs) }}", blocks["benchmark"])
         self.assertIn("run: make qualify-verus", blocks["verus-qualify"])
         self.assertIn("phase: [debug, release]", blocks["verus-qualify"])
-        self.assertIn("os: [ubuntu-latest, macos-14]", blocks["verus-qualify"])
+        self.assertIn("os: [ubuntu-latest, macos-15]", blocks["verus-qualify"])
+        evidence = (ROOT / ".github/workflows/v072-evidence-checks.yml").read_text()
+        self.assertIn("runs-on: macos-15", evidence)
+        self.assertNotIn("runs-on: macos-14", evidence)
         self.assertIn("VERUS_QUALIFICATION_PHASE: ${{ matrix.phase }}", blocks["verus-qualify"])
         self.assertIn("VERUS_MUTATION_OUTPUT: evidence/verus/${{ matrix.target }}/${{ matrix.phase }}/mutations", blocks["verus-qualify"])
         self.assertIn("needs: [ci-policy, verus-qualify]\n    if: always()", blocks["verus-verify"])
+        self.assertIn("name: Verus verify and qualify (VS6) (${{ matrix.check_os }}, ${{ matrix.target }})", blocks["verus-verify"])
+        self.assertIn("          - os: macos-15\n            check_os: macos-14\n            target: aarch64-apple-darwin", blocks["verus-verify"])
+        self.assertIn("runs-on: ${{ matrix.os }}", blocks["verus-verify"])
         self.assertIn("run: python3 scripts/ci-scope.py check-verus", blocks["verus-verify"])
         self.assertIn("--status passed --merge target/verus-phases", blocks["verus-verify"])
         self.assertIn("name: verus-phase-${{ matrix.target }}-debug", blocks["verus-verify"])
@@ -100,7 +191,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("VERUS_QUALIFICATION_OUTPUT: evidence/verus/${{ matrix.target }}", blocks["verus-verify"])
         self.assertIn('"$VERUS_QUALIFICATION_OUTPUT/rockstream-debug" --help', blocks["verus-verify"])
         self.assertIn('"$VERUS_QUALIFICATION_OUTPUT/rockstream-release" --help', blocks["verus-verify"])
-        self.assertIn("os: [ubuntu-latest, macos-14]", blocks["verus-consumer"])
+        self.assertIn("os: [ubuntu-latest, macos-15]", blocks["verus-consumer"])
         self.assertIn("run: cargo build --locked --release -p rockstream-cli", blocks["verus-consumer"])
         self.assertNotIn("cargo build --locked --release -p rockstream-cli", blocks["verus-verify"])
         runner = (ROOT / "scripts/run-verus-qualification.sh").read_text()
@@ -143,7 +234,7 @@ class PolicyTests(unittest.TestCase):
     def test_diff_failure_cannot_become_a_docs_exclusion(self):
         with tempfile.TemporaryDirectory() as tmp:
             event = Path(tmp) / "event.json"
-            event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}}}))
+            event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}, "draft": False}}))
             with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event),
                                          "GITHUB_SHA": "candidate"}), \
                  patch.object(selection.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "git")):

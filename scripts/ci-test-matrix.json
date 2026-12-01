@@ -23,6 +23,7 @@
   "sim_lib_job": "pr-sim-unit",
   "target_jobs": {
     "rockstream-gateway/test:pg18_differential_conformance_tests": "pr-postgres-differential",
+    "rockstream-gateway/test:v072_durable_subscription_publication_tests": "pr-gateway",
     "rockstream-gateway/test:auth_scram_tests": "pr-gateway",
     "rockstream-gateway/test:gateway_dml_tests": "pr-gateway",
     "rockstream-gateway/test:gateway_extended_query_tests": "pr-gateway",
@@ -106,6 +107,7 @@
     "nightly-docker": [
       "checkpoint_recovery",
       "real_cluster_chaos_soak_tests",
+      "real_postgres_cdc_chaos_tests",
       "recovery_slo_tests",
       "resource_leak_soak_real_binary_tests",
       "shard_migration_tc_tests",
@@ -157,7 +159,8 @@
         "rockstream-gateway/test:gateway_proof_tests",
         "rockstream-gateway/test:golden_wire_tests",
         "rockstream-gateway/test:listen_notify_tests",
-        "rockstream-gateway/test:transaction_savepoint_tests"
+        "rockstream-gateway/test:transaction_savepoint_tests",
+        "rockstream-gateway/test:v072_durable_subscription_publication_tests"
       ]
     },
     "pr-postgres-differential": {
@@ -296,6 +299,15 @@
         "docker"
       ]
     },
+    "rockstream-sim/test:real_postgres_cdc_chaos_tests": {
+      "features": [
+        "simulation",
+        "docker_tests"
+      ],
+      "services": [
+        "docker"
+      ]
+    },
     "rockstream-sim/test:resource_leak_soak_real_binary_tests": {
       "features": [
         "simulation",
@@ -353,6 +365,9 @@
     "rockstream-cli::test/r1_real_worker_data_plane_tests::real_workers_execute_aggregate_join_and_fenced_failover": "Unimplemented direct gateway-to-worker source transport; #110 audit A1. This ignored case is not executed and does not count as a mandatory pass.",
     "rockstream-sql::test/lfs_catalog::register_workload_survives_restart_minio_tc": "Ignored placeholder (empty body), not a MinIO proof; must implement real assertions before treating as mandatory.",
     "rockstream-sql::test/lfs_catalog::index_point_lookup_minio_tc": "Ignored placeholder (empty body), not a MinIO proof; must implement real assertions before treating as mandatory.",
-    "rockstream-sql::test/lfs_catalog::index_backfill_minio_tc": "Ignored placeholder (empty body), not a MinIO proof; must implement real assertions before treating as mandatory."
+    "rockstream-sql::test/lfs_catalog::index_backfill_minio_tc": "Ignored placeholder (empty body), not a MinIO proof; must implement real assertions before treating as mandatory.",
+    "rockstream-storage::test/enospc_recovery_tests::dm_log_writes_replays_the_exact_post_ack_epoch": "Requires Linux root and dm-log-writes device-mapper support; the dedicated post-ack-block-crash workflow runs this ignored case and captures source-bound recovery evidence, so the ordinary package shard does not execute it.",
+    "rockstream-cli::test/automatic_skew_process_tests::four_process_skew_p99_is_within_twice_uniform": "Requires a release build and 100 measured epochs per profile. The dedicated automatic-skew-qualification workflow executes this ignored case with exact oracle and source-bound measured evidence; ordinary package execution is not a performance pass.",
+    "rockstream-cli::test/automatic_skew_process_tests::shared_store_two_to_four_to_two_workers_preserves_exact_output": "Requires real Docker/MinIO and separate worker processes. The dedicated automatic-skew-qualification workflow executes this ignored case; ordinary package execution does not count as shared-store movement qualification."
   }
 }

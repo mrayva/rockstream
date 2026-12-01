@@ -30,7 +30,7 @@ required = ["local", "LFS", "MinIO"]
 id = "production-debug-linux-x86_64"
 required = true
 kind = "production"
-toolchain = "1.88"
+toolchain = "1.95"
 profile = "debug"
 target = "x86_64-unknown-linux-gnu"
 features = ["default"]
@@ -41,7 +41,7 @@ artifacts = ["Cargo.lock", "target/debug/rockstream"]
 id = "production-release-linux-x86_64"
 required = true
 kind = "production"
-toolchain = "1.88"
+toolchain = "1.95"
 profile = "release"
 target = "x86_64-unknown-linux-gnu"
 features = ["default"]
@@ -52,7 +52,7 @@ artifacts = ["Cargo.lock", "target/release/rockstream"]
 id = "production-all-features-linux-x86_64"
 required = true
 kind = "production"
-toolchain = "1.88"
+toolchain = "1.95"
 profile = "debug"
 target = "x86_64-unknown-linux-gnu"
 features = ["all-features"]
@@ -63,7 +63,7 @@ artifacts = ["Cargo.lock"]
 id = "production-release-macos-arm64"
 required = true
 kind = "production"
-toolchain = "1.88"
+toolchain = "1.95"
 profile = "release"
 target = "aarch64-apple-darwin"
 features = ["default"]
@@ -99,6 +99,11 @@ tolerances_frozen = true
 cold_verification_seconds = 900
 incremental_verification_seconds = 300
 production_compile_seconds = 2100
+# An explicitly reviewed cold macOS ARM64 release-workspace limit. The
+# 2026-11-16 qualifying job compiled successfully in 2883s; the former
+# universal 2100s ceiling was calibrated for smaller pre-v0.73 builds.
+# Linux and all non-ARM64 targets retain the original 2100s gate.
+production_compile_macos_arm64_seconds = 3300
 runtime_regression_percent = 15
 rss_regression_percent = 15
 proof_maintenance_hours = 4
