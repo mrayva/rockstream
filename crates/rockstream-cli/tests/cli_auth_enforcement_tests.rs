@@ -182,6 +182,140 @@ async fn configured_mtls_auth_mode_fails_closed_without_gateway_tls() {
 }
 
 #[test]
+fn release_cli_rejects_mtls_without_client_ca_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let mut node_config = NodeConfig::default();
+    node_config.auth.mode = "mtls".to_string();
+    node_config.gateway.tls.cert_path = Some(pki.gateway_cert_path);
+    node_config.gateway.tls.key_path = Some(pki.gateway_key_path);
+    let config_path = tmp.path().join("node.toml");
+    let storage = tmp.path().join("storage");
+    std::fs::write(&config_path, toml::to_string(&node_config).unwrap()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        .args([
+            "start",
+            "--role",
+            "gateway",
+            "--storage",
+            storage.to_str().unwrap(),
+            "--listen",
+            "not-an-address",
+            "--auth",
+            "mtls",
+        ])
+        .env("RUST_LOG", "off")
+        .env_remove("ROCKSTREAM_CONFIG")
+        .env("ROCKSTREAM_CONFIG", config_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let detail = "mTLS requires gateway TLS certificate, key, and client CA paths";
+    assert_eq!(
+        normalize_correlation_id(output.stderr),
+        format!(
+            "[RS-0002] config.invalid: Configuration error (detail={detail}) (correlation_id=<correlation_id> context=detail={detail}) next_steps: Check configuration file and CLI flags.\n  next steps: Configure gateway.tls.cert_path, key_path, and ca_cert_path.\n"
+        )
+    );
+    assert!(
+        !storage.exists(),
+        "missing client CA created gateway storage"
+    );
+}
+
+#[tokio::test]
+async fn configured_mtls_auth_mode_rejects_a_mismatched_key_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let mut node_config = NodeConfig::default();
+    node_config.auth.mode = "mtls".to_string();
+    node_config.gateway.tls.cert_path = Some(pki.gateway_cert_path);
+    node_config.gateway.tls.key_path = Some(pki.cli_key_path);
+    node_config.gateway.tls.ca_cert_path = Some(pki.ca_cert_path);
+    let mut opts = test_options(
+        tmp.path().join("mtls"),
+        "mtls",
+        Some("127.0.0.1:0".to_string()),
+    );
+    opts.node_config = Some(node_config);
+
+    let error = start_gateway(&opts)
+        .await
+        .expect_err("mTLS startup must reject a key that does not match its certificate");
+    assert_eq!(
+        error.to_string(),
+        "RS-0002 gateway mTLS configuration is invalid: [RS-2405] auth.tls_config_invalid: keys may not be consistent: KeyMismatch. next_steps: Verify the configured paths point to valid PEM-encoded certificate/key files readable by the gateway process.\n  next steps: Check the gateway certificate, key, and client CA files."
+    );
+}
+
+#[tokio::test]
+async fn release_cli_rejects_mismatched_mtls_key_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let mut node_config = NodeConfig::default();
+    node_config.auth.mode = "mtls".to_string();
+    node_config.gateway.tls.cert_path = Some(pki.gateway_cert_path);
+    node_config.gateway.tls.key_path = Some(pki.cli_key_path);
+    node_config.gateway.tls.ca_cert_path = Some(pki.ca_cert_path);
+    let config_path = tmp.path().join("node.toml");
+    let storage = tmp.path().join("storage");
+    std::fs::write(&config_path, toml::to_string(&node_config).unwrap()).unwrap();
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rockstream"));
+    command
+        .args([
+            "start",
+            "--role",
+            "gateway",
+            "--storage",
+            storage.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--auth",
+            "mtls",
+        ])
+        .env("RUST_LOG", "off")
+        .env_remove("ROCKSTREAM_CONFIG")
+        .env("ROCKSTREAM_CONFIG", config_path)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await
+    {
+        Ok(status) => status.unwrap(),
+        Err(_) => {
+            child.kill().await.unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            panic!(
+                "gateway did not reject the mismatched mTLS key before listening: stdout={}, stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+    let output = child.wait_with_output().await.unwrap();
+    assert_eq!(output.status, status);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(500)])
+    );
+    let detail = "gateway mTLS configuration is invalid: [RS-2405] auth.tls_config_invalid: keys may not be consistent: KeyMismatch. next_steps: Verify the configured paths point to valid PEM-encoded certificate/key files readable by the gateway process.";
+    assert_eq!(
+        normalize_correlation_id(output.stderr),
+        format!(
+            "[RS-0002] config.invalid: Configuration error (detail={detail}) (correlation_id=<correlation_id> context=detail={detail}) next_steps: Check configuration file and CLI flags.\n  next steps: Check the gateway certificate, key, and client CA files.\n"
+        )
+    );
+}
+
+#[test]
 fn oidc_missing_configuration_fails_before_storage_or_listener_start() {
     let tmp = tempfile::tempdir().unwrap();
     let storage = tmp.path().join("gateway-storage");
@@ -213,6 +347,49 @@ fn oidc_missing_configuration_fails_before_storage_or_listener_start() {
 }
 
 #[test]
+fn release_cli_rejects_whitespace_oidc_issuer_before_storage_or_listener_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = tmp.path().join("gateway-storage");
+    let config_path = tmp.path().join("node.toml");
+    let mut node_config = NodeConfig::default();
+    node_config.auth.mode = "oidc".to_string();
+    node_config.auth.oidc_issuer = Some(" \t".to_string());
+    node_config.auth.oidc_audience = Some("rockstream".to_string());
+    node_config.auth.oidc_jwks_url = Some("https://issuer.example/jwks".to_string());
+    node_config.gateway.tls.cert_path = Some(PathBuf::from("gateway.pem"));
+    node_config.gateway.tls.key_path = Some(PathBuf::from("gateway-key.pem"));
+    std::fs::write(&config_path, toml::to_string(&node_config).unwrap()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        .args([
+            "start",
+            "--role",
+            "gateway",
+            "--storage",
+            storage.to_str().unwrap(),
+            "--listen",
+            "not-an-address",
+            "--auth",
+            "oidc",
+        ])
+        .env_remove("ROCKSTREAM_CONFIG")
+        .env("ROCKSTREAM_CONFIG", config_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        normalize_correlation_id(output.stderr),
+        "[RS-0002] config.invalid: Configuration error (detail=OIDC requires auth.oidc_issuer, auth.oidc_audience, and auth.oidc_jwks_url) (correlation_id=<correlation_id> context=detail=OIDC requires auth.oidc_issuer, auth.oidc_audience, and auth.oidc_jwks_url) next_steps: Check configuration file and CLI flags.\n  next steps: Configure the issuer, audience, and JWKS endpoint before starting the gateway.\n"
+    );
+    assert!(
+        !storage.exists(),
+        "invalid OIDC config created gateway storage"
+    );
+}
+
+#[test]
 fn test_startup_log_contains_auth_mode() {
     let tmp = tempfile::tempdir().unwrap();
     let opts = test_options(tmp.path().to_path_buf(), "off", None);
@@ -222,5 +399,65 @@ fn test_startup_log_contains_auth_mode() {
     assert!(
         outcome.events_written >= 1,
         "Audit log should contain startup events"
+    );
+}
+
+#[tokio::test]
+async fn release_cli_rejects_expired_mtls_gateway_certificate_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let mut node_config = NodeConfig::default();
+    node_config.auth.mode = "mtls".to_string();
+    node_config.gateway.tls.cert_path = Some(pki.expired_cert_path);
+    node_config.gateway.tls.key_path = Some(pki.expired_key_path);
+    node_config.gateway.tls.ca_cert_path = Some(pki.ca_cert_path);
+    let config_path = tmp.path().join("node.toml");
+    let storage = tmp.path().join("storage");
+    std::fs::write(&config_path, toml::to_string(&node_config).unwrap()).unwrap();
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rockstream"));
+    command
+        .args([
+            "start",
+            "--role",
+            "gateway",
+            "--storage",
+            storage.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--auth",
+            "mtls",
+        ])
+        .env("RUST_LOG", "off")
+        .env_remove("ROCKSTREAM_CONFIG")
+        .env("ROCKSTREAM_CONFIG", config_path)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await
+    {
+        Ok(status) => status.unwrap(),
+        Err(_) => {
+            child.kill().await.unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            panic!(
+                "gateway did not reject the expired mTLS certificate before listening: stdout={}, stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+    let output = child.wait_with_output().await.unwrap();
+    assert_eq!(output.status, status);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let detail = "gateway mTLS configuration is invalid: [RS-2405] auth.tls_config_invalid: server certificate is expired or not yet valid. next_steps: Verify the configured paths point to valid PEM-encoded certificate/key files readable by the gateway process.";
+    assert_eq!(
+        normalize_correlation_id(output.stderr),
+        format!(
+            "[RS-0002] config.invalid: Configuration error (detail={detail}) (correlation_id=<correlation_id> context=detail={detail}) next_steps: Check configuration file and CLI flags.\n  next steps: Check the gateway certificate, key, and client CA files.\n"
+        )
     );
 }

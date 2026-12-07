@@ -7,6 +7,7 @@ A build, a --list result, or an ignored test is never credited as execution.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -201,12 +202,12 @@ def observed_results(
             else:
                 item.update(outcome="unexpected_skip", reason="mandatory test is #[ignore]")
                 errors.append(f"ignored mandatory case: {cid}")
-        elif SKIP_LINE.search(event.get("stdout") or ""):
-            item.update(outcome="unexpected_skip", reason="test body printed a SKIP marker despite libtest success")
-            errors.append(f"unexpected in-test skip: {cid}")
         elif event["event"] == "failed":
             item.update(outcome="failed", reason=(event.get("stdout") or "test failed")[-20000:])
             errors.append(f"failed mandatory case: {cid}")
+        elif SKIP_LINE.search(event.get("stdout") or ""):
+            item.update(outcome="unexpected_skip", reason="test body printed a SKIP marker despite libtest success")
+            errors.append(f"unexpected in-test skip: {cid}")
         else:
             item["outcome"] = "passed"
             mandatory_passed += 1
@@ -506,12 +507,16 @@ def failure_summary(result: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_job(job: str, packages: dict, targets: dict, owner: dict, policy: dict, out: Path) -> int:
+def run_job(job: str, packages: dict, targets: dict, owner: dict, policy: dict, out: Path,
+            *, policy_sha256: str | None = None) -> int:
     spec = policy["jobs"][job]
     selected = selected_targets(job, targets, owner, policy)
     result = {
         "schema_version": 1, "job": job, "tier": spec["tier"],
         "revision": os.environ.get("GITHUB_SHA", "local"),
+        "repository": os.environ.get("GITHUB_REPOSITORY"),
+        "run_id": os.environ.get("GITHUB_RUN_ID"), "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+        "policy_sha256": policy_sha256,
         "targets": [], "errors": [], "status": "failed",
     }
     env = os.environ.copy()
@@ -650,7 +655,8 @@ def main() -> int:
     parser.add_argument("--job", help="CI job name when running tests")
     parser.add_argument("--out", type=Path, help="Write inventory or execution evidence JSON")
     args = parser.parse_args()
-    policy = json.loads(POLICY.read_text())
+    raw_policy = POLICY.read_bytes()
+    policy = json.loads(raw_policy)
     if policy["schema_version"] != 1:
         parser.error("unsupported test policy version")
     packages, targets = inventory(cargo_metadata())
@@ -670,7 +676,8 @@ def main() -> int:
     if not args.job or args.job not in policy["jobs"]:
         parser.error("run requires a defined --job")
     return run_job(args.job, packages, targets, owner, policy,
-                   args.out or Path("target/ci-test-results") / (args.job + ".json"))
+                   args.out or Path("target/ci-test-results") / (args.job + ".json"),
+                   policy_sha256=hashlib.sha256(raw_policy).hexdigest())
 
 
 if __name__ == "__main__":

@@ -15,10 +15,16 @@ on:
       - "**/AGENTS.md"
       - "**/openwiki/**"
       - "**/.openwikiignore"
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   workflow_dispatch:
   schedule:
     # Ready PRs and main pushes retain the existing gates; this clean-state pass is weekly.
     - cron: "47 20 * * 1"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -38,6 +44,7 @@ jobs:
       expensive: ${{ steps.select.outputs.expensive }}
       scope: ${{ steps.select.outputs.scope }}
       deferred: ${{ steps.select.outputs.deferred }}
+      merge_group_identity: ${{ steps.select.outputs.merge_group_identity }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -104,6 +111,20 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         if: needs.ci-policy.outputs.scope == 'full'
+      - name: Record advisory Cargo impact (shadow only)
+        if: github.event_name == 'pull_request' && needs.ci-policy.outputs.scope == 'full'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: python3 -B scripts/ci-impact-shadow.py
+      - name: Upload advisory CI impact
+        if: github.event_name == 'pull_request' && needs.ci-policy.outputs.scope == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-impact-shadow
+          path: target/ci-impact-shadow.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Free runner disk space
         if: needs.ci-policy.outputs.scope == 'full'
         run: |
@@ -178,10 +199,16 @@ jobs:
         run: python3 -B scripts/ci-preflight.test.py
       - name: CI timing-report self-tests
         run: python3 -B scripts/ci-run-metrics.test.py
+      - name: CI shadow impact self-tests
+        run: python3 -B scripts/ci-impact-shadow.test.py
+      - name: CI shadow comparison self-tests
+        run: python3 -B scripts/ci-impact-compare.test.py
       - name: CI isolated compiler-cache pilot self-tests
         run: python3 -B scripts/ci-sccache-pilot.test.py
       - name: CI prose-only scope and required-check self-tests
         run: python3 -B scripts/ci-scope.test.py
+      - name: CI merge-group admission self-tests
+        run: python3 -B scripts/ci-merge-group.test.py
       - name: CI post-merge audit self-tests
         run: python3 -B scripts/ci-post-merge-audit.test.py
       - name: Validate Cargo test target assignment
@@ -434,7 +461,7 @@ jobs:
           - storage-sql
           - gateway-components
     permissions:
-      actions: write
+      actions: read
       contents: read
     steps:
       - uses: actions/checkout@v4
@@ -630,7 +657,7 @@ jobs:
               echo "run=false" >> "$GITHUB_OUTPUT"
             fi
           else
-            # push to main / tags always runs the full formal-verify suite.
+            # Merge groups, main pushes, tags, schedule and dispatch run the full suite.
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Install FizzBee

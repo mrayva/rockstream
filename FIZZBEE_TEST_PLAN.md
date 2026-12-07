@@ -701,6 +701,30 @@ reached a green CI-fast result (~5s, comparable to M4's own ~6.6s baseline)
 after five iterative state-space/liveness fixes, documented in the spec's own
 header comments and in `formal/findings.md`.
 
+### 3.9 M8 — Independent Scoped Frontier Progress
+
+**Safety**
+
+- **M8-S1 — Scope-local meet safety.** `always`: each published scope frontier
+  is bounded by the meet of that scope's active members. Reports from another
+  dependency graph cannot advance it.
+
+**Liveness**
+
+- **M8-L1 — Healthy-scope progress.** `always eventually`: a healthy scope
+  reaches its complete frontier under fair member-report and publication
+  actions while a separate scope remains stalled.
+
+**Coverage**
+
+- **COV-M8**: `exists` a state where the healthy scope reaches `MAX_EPOCH` while
+  the stalled scope remains at zero.
+
+Spec: [`formal/m8_scoped_frontier.fizz`](formal/m8_scoped_frontier.fizz). It
+models the safety boundary added by the bounded scoped-frontier registry; it
+does not model catalog-derived membership, query visibility, or cloud failure
+domains.
+
 **M7 persisted-authority startup boundary (issue #104).** The M7 Raft
 model assumes a running node has first restored its durable
 `(current_term, voted_for)` pair. A never-before-created state object is
@@ -828,6 +852,16 @@ restarts the control process between creation, deletion, and exact replay, then
 checks that replay leaves the complete deletion-correlated audit records
 unchanged. This security-catalog mutation does not change the coordinator,
 worker, lease, or epoch transitions modeled by M1–M7.
+
+The authorized `SHOW SECRETS` metadata projection exposes the existing secret
+version and sorted, deduplicated source/sink consumer references. It reads
+durable metadata without changing secret writes, credential resolution,
+rotation-operation transitions, or epoch coordination. The
+`administrator_can_manage_secret_and_read_only_its_metadata` and
+`secret_literal_is_absent_from_audit_and_metadata_artifacts` regressions check
+the public result shape, value redaction, and durable reference listing. This
+read-only projection adds no M1–M7 state transition; end-to-end rotation-status
+evidence remains open under V073-05.
 
 The legacy ACL documentation clarification records that `AclStore` is
 in-memory and has no catalog reader or writer. It changes no coordinator,

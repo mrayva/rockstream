@@ -95,6 +95,9 @@ mod management_auth;
 
 use management_auth::try_management_client;
 
+// Signed by the actor-assertion fixture key published by serve_jwks as nbf-rsa.
+const BOB_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6Im5iZi1yc2EiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoicm9ja3N0cmVhbSIsInN1YiI6ImJvYiIsImV4cCI6NDEwMjQ0NDgwMH0.SdJ7rmxuQe_pIto-CbV7VTB0YXiQDAMf0EXdUvBWdLwWdQp_8BCj9ZQwjCNVF1G7ymh7JBiOrzu7GwImTXKXH_slIucR17PUDk0H1ZOLHwxyW6jbySuwQsbmELlf3nlDYtmzTfxc5sw2AFom-yPOTdOYWMHYoxHC6qw0tmYfsHmqQtA0asKi04JhsXea6xAi9vQJoN0SOQ-AQO9ux7vejHWzucv6BTGHafvLGPrDTgpMey485r-_SMgNrWCLk6c42vU1jl47VNhHCRcXRlKRZ1z_tTu4GM3mJtGwE5wRIzyp96QOkY4Y_2frRJ9rOGKPxTGSHhB4bYMukY8W2Ln0VA";
+
 const TEST_JWKS: &str = r#"{"keys":[{"kty":"RSA","use":"sig","kid":"test-rsa","alg":"RS256","n":"uC5TZBsRzpdMEuqLcWOwt2Lpxpgm9ndeGckqfIDXk91vhkJkwZmnI6flKMl7Q76xTKPmElATzyjc0SCthFS9Y2LFuunjfWdz1mBqrldJy90LZ3Jc65o3ZHxq4XPZCcSF7ysbFhBYC85LApxCOwn2ibtmOAA2K_5G4ZuXZkavlqXfHE8ETbWBghh7pUlOqAfx915ge_2vTs0Z1CeBShizn4ZRvPnlSCzoVt4fOHIpE_mESnJ1hYtS3zz9b_8fILwIzo2vxJAn3FMxvzb5UJIUJGfaqQVcvjXEHYwjiLncIeMSYEWgCFYdBuQTjI1YqFmNMFZSFJqZNoeOgTvrZmKx8w","e":"AQAB"}]}"#;
 const EXPIRED_JWK: &str = r#"{"kty":"RSA","use":"sig","kid":"expired-rsa","alg":"RS256","n":"1EAvcvNNqEitQgm7G-0cS1NV6X0JM4UBR1CRc7Ye3thwDkiOp-OCm_K0eooIytTX8v6LBaphymD9rUBVWEpH23XZESlf2El9nXaa7wTYmBkISXSTky90WHGB91MPVk-OY3abfGnX1hIaW-gFawjaprCCbt3pwxKkQMDgC42Qu1WvUUAHlCtgbJp_j-zflKaZDS-HXDT5kfYLptmhoEN1p6EkQxgF6BARB00SokWf-XE8cJ6OOUDMPgrFe6I6zJjtl2ndGtvNEI-EmZKaq59sRAJ45C9nBz8MdQtkOGs5Bp_QF2KIddGmQ3HvykYZiuDvy94yqAAREpfaxQiZJai27w","e":"AQAB"}"#;
 const VALID_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QtcnNhIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoicm9ja3N0cmVhbSIsInN1YiI6ImFsaWNlIiwiZXhwIjo0MTAyNDQ0ODAwfQ.MS2GUK9CGRv3nRBI7cjJiTAq5Uq7_TKUbwbnghcxnl8uTaV3hC3k1GXN2knEZ3W2R7ZtVgsvG085Qizuf4u6O0jJS-txM2uqUJg4M2q59OzV0nmDKmZBwqF_w0h63Vy4aO5tFrNkY-1F9fsMQ_WVBr1_Sid4aBZrcdhn3xVCQEnm7MRfD4U_tDLEyDeBeOYegJl5WDZDIwA8vmdCteyj80aqsnndyntqgTvCzBfwLZQKKwzoKNAMubKk-4npFishD19Hvmgbp0hX-ITc7DMTrszIb18oKq3AJOuCHiZ9kNsM2mwP-DVPlbcV6jQqHHosrfXAE0O7DdcaQqUkwB5mBQ";
@@ -150,6 +153,41 @@ async fn serve_jwks(listener: TcpListener, requests: usize, transient_failures: 
         stream.write_all(response.as_bytes()).await.unwrap();
         stream.write_all(&body).await.unwrap();
     }
+}
+
+async fn serve_jwks_with_blocked_expired_refresh(
+    listener: TcpListener,
+    refresh_started: tokio::sync::oneshot::Sender<()>,
+    release_refresh: tokio::sync::oneshot::Receiver<()>,
+) {
+    let body = TEST_JWKS.as_bytes();
+    let (mut initial, _) = listener.accept().await.unwrap();
+    let mut request = [0; 2048];
+    let _ = initial.read(&mut request).await.unwrap();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: max-age=1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    initial.write_all(response.as_bytes()).await.unwrap();
+    initial.write_all(body).await.unwrap();
+
+    let (mut refresh, _) = listener.accept().await.unwrap();
+    let _ = refresh.read(&mut request).await.unwrap();
+    refresh_started.send(()).unwrap();
+    release_refresh.await.unwrap();
+    refresh
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+
+    let (mut recovered, _) = listener.accept().await.unwrap();
+    let _ = recovered.read(&mut request).await.unwrap();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    recovered.write_all(response.as_bytes()).await.unwrap();
+    recovered.write_all(body).await.unwrap();
 }
 
 async fn serve_chunked_oversized_jwks(listener: TcpListener) {
@@ -431,6 +469,34 @@ async fn read_worker_secret_cache_metrics(address: std::net::SocketAddr) -> Opti
     (lines.len() == 2).then_some(lines)
 }
 
+async fn read_jwks_refresh_waiter_metric(address: std::net::SocketAddr) -> Option<u64> {
+    let mut stream = tokio::net::TcpStream::connect(address).await.ok()?;
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.ok()?;
+    response
+        .split_once("\r\n\r\n")?
+        .1
+        .lines()
+        .find_map(|line| line.strip_prefix("jwks_refresh_waiters ")?.parse().ok())
+}
+
+async fn wait_for_jwks_refresh_waiter_metric(address: std::net::SocketAddr, expected: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if read_jwks_refresh_waiter_metric(address).await == Some(expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("JWKS refresh waiter metric did not reach the expected value");
+}
+
 async fn wait_for_worker_secret_cache_metrics(
     address: std::net::SocketAddr,
     entries: u64,
@@ -478,11 +544,20 @@ async fn oidc_authentication_error(
     token: &str,
     client_tls: &rustls::ClientConfig,
 ) -> tokio_postgres::Error {
+    oidc_authentication_error_for_user(port, "alice", token, client_tls).await
+}
+
+async fn oidc_authentication_error_for_user(
+    port: u16,
+    username: &str,
+    token: &str,
+    client_tls: &rustls::ClientConfig,
+) -> tokio_postgres::Error {
     let mut config = tokio_postgres::Config::new();
     config
         .host("127.0.0.1")
         .port(port)
-        .user("alice")
+        .user(username)
         .password(token)
         .dbname("test")
         .ssl_mode(tokio_postgres::config::SslMode::Require);
@@ -495,6 +570,33 @@ async fn oidc_authentication_error(
         Err(error) => error,
         Ok(_) => panic!("the release process accepted a rejected OIDC token"),
     }
+}
+
+async fn oidc_authentication_query(
+    port: u16,
+    token: &str,
+    client_tls: &rustls::ClientConfig,
+) -> Result<Vec<i64>, tokio_postgres::Error> {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host("127.0.0.1")
+        .port(port)
+        .user("alice")
+        .password(token)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (client, connection) = config
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+            client_tls.clone(),
+        ))
+        .await?;
+    let connection_task = tokio::spawn(connection);
+    let result = client
+        .query("SELECT 1 AS value", &[])
+        .await
+        .map(|rows| rows.into_iter().map(|row| row.get(0)).collect());
+    connection_task.abort();
+    result
 }
 
 async fn assert_scram_login_rejected(port: u16, username: &str) {
@@ -803,6 +905,35 @@ fn start_gateway_process(
     audience: &str,
     jwks_url: &str,
 ) -> RunningGateway {
+    start_gateway_process_with_metrics(
+        working_dir,
+        storage,
+        address,
+        cert_path,
+        key_path,
+        auth_mode,
+        ca_cert_path,
+        issuer,
+        audience,
+        jwks_url,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_gateway_process_with_metrics(
+    working_dir: &Path,
+    storage: &Path,
+    address: std::net::SocketAddr,
+    cert_path: &Path,
+    key_path: &Path,
+    auth_mode: &str,
+    ca_cert_path: Option<&Path>,
+    issuer: &str,
+    audience: &str,
+    jwks_url: &str,
+    metrics_addr: Option<&str>,
+) -> RunningGateway {
     let mut node_config = rockstream_types::config::NodeConfig::default();
     node_config.auth.mode = auth_mode.to_string();
     node_config.auth.oidc_issuer = Some(issuer.to_string());
@@ -817,7 +948,8 @@ fn start_gateway_process(
     )
     .unwrap();
 
-    let child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rockstream"));
+    command
         .current_dir(working_dir)
         .env("RUST_LOG", "info")
         .env("RS_SECRET_KEK", "release-test-kek")
@@ -833,7 +965,11 @@ fn start_gateway_process(
             &address.to_string(),
             "--auth",
             auth_mode,
-        ])
+        ]);
+    if let Some(metrics_addr) = metrics_addr {
+        command.args(["--metrics-addr", metrics_addr]);
+    }
+    let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -1195,6 +1331,33 @@ async fn start_control_process_with_operator(
         provision_first_admin,
         seed_worker_secret,
         None,
+        None,
+    )
+    .await
+}
+
+async fn start_control_process_with_reserved_ports(
+    working_dir: &Path,
+    storage: &Path,
+    address: std::net::SocketAddr,
+    management_address: std::net::SocketAddr,
+    pki: &rockstream_test_support::pki::TestPki,
+    minio: Option<(u16, &str)>,
+    reserved_ports: (tokio::net::TcpListener, tokio::net::TcpListener),
+) -> RunningGateway {
+    start_control_process_with_operator_and_crash_after(
+        working_dir,
+        storage,
+        address,
+        management_address,
+        pki,
+        minio,
+        true,
+        None,
+        true,
+        false,
+        None,
+        Some(reserved_ports),
     )
     .await
 }
@@ -1228,6 +1391,7 @@ async fn start_control_process_with_operator_and_crash_after(
     provision_first_admin: bool,
     seed_worker_secret: bool,
     crash_after: Option<&str>,
+    reserved_ports: Option<(tokio::net::TcpListener, tokio::net::TcpListener)>,
 ) -> RunningGateway {
     let fingerprint = certificate_sha256(&pki.cli_cert_path);
     let principal = if support_operator {
@@ -1358,6 +1522,8 @@ async fn start_control_process_with_operator_and_crash_after(
     if let Some(boundary) = crash_after {
         command.env("ROCKSTREAM_TEST_SUPPORT_ARTIFACT_CRASH_AFTER", boundary);
     }
+    // Keep each selected port reserved through setup, then release it for the child bind.
+    drop(reserved_ports);
     let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -2027,6 +2193,49 @@ async fn management_authorization_is_isolated_between_process_instances() {
     process_b.0.wait().unwrap();
 }
 
+fn actor_assertion_with_audience(
+    assertion: &str,
+    private_key_path: &Path,
+    audience: &str,
+) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let (signing_input, _) = assertion.rsplit_once('.').unwrap();
+    let (header, payload) = signing_input.split_once('.').unwrap();
+    let mut claims: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+    claims["aud"] = serde_json::Value::String(audience.to_owned());
+    let signing_input = format!(
+        "{header}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+    );
+
+    let private_key = rustls_pemfile::private_key(&mut BufReader::new(
+        std::fs::File::open(private_key_path).unwrap(),
+    ))
+    .unwrap()
+    .unwrap();
+    let key_pair = match private_key {
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key) => {
+            ring::signature::RsaKeyPair::from_pkcs8(key.secret_pkcs8_der()).unwrap()
+        }
+        rustls::pki_types::PrivateKeyDer::Pkcs1(key) => {
+            ring::signature::RsaKeyPair::from_der(key.secret_pkcs1_der()).unwrap()
+        }
+        _ => panic!("actor assertion fixture key must be RSA"),
+    };
+    let mut signature = vec![0; key_pair.public().modulus_len()];
+    key_pair
+        .sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &ring::rand::SystemRandom::new(),
+            signing_input.as_bytes(),
+            &mut signature,
+        )
+        .unwrap();
+    format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature))
+}
+
 #[tokio::test]
 async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
@@ -2072,7 +2281,7 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     };
     let mut config = rockstream_types::config::NodeConfig::default();
     config.node.deployment_id = Some("release-deployment".to_owned());
-    config.auth.actor_assertion_public_key_path = Some(assertion_public_key);
+    config.auth.actor_assertion_public_key_path = Some(assertion_public_key.clone());
     std::fs::write(
         temp.path().join("rockstream.toml"),
         toml::to_string(&config).unwrap(),
@@ -2152,6 +2361,25 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
             digest,
         )
         .unwrap();
+    let wrong_audience = actor_assertion_with_audience(
+        &assertion,
+        &assertion_private_key,
+        "rockstream-control:wrong-audience",
+    );
+    let verifier = rockstream_control::delegation::ActorAssertionVerifier::from_jwk_file(
+        &assertion_public_key,
+        "release-deployment",
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(verifier.verify(&assertion, digest, now).is_ok());
+    assert_eq!(
+        verifier.verify(&wrong_audience, digest, now).unwrap_err(),
+        "actor assertion claims are expired or do not match this request"
+    );
     let mut revoked_request = request.clone();
     revoked_request.workload_name = "revoked_view".to_owned();
     let revoked_digest = rockstream_control::delegation::request_digest(
@@ -2305,6 +2533,14 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         identity_denial.to_string(),
         "RS-2400: gateway actor assertion is invalid, expired, or bound to another deployment/request; Provide valid credentials (Bearer token or mTLS certificate)"
     );
+    let audience_denial = client
+        .deploy_delegated(request.clone(), &wrong_audience)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        audience_denial.to_string(),
+        "RS-2400: gateway actor assertion is invalid, expired, or bound to another deployment/request; Provide valid credentials (Bearer token or mTLS certificate)"
+    );
     let replay_denial = client
         .deploy_delegated(request.clone(), &wrong_request)
         .await
@@ -2340,7 +2576,7 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     principals_after.sort_by_key(|principal| principal.id);
     assert_eq!(principals_after, principals_after_policy_change);
     let records = recovered.list_security_audit_records().await.unwrap();
-    assert_eq!(records.len(), audit_before.len() + 5);
+    assert_eq!(records.len(), audit_before.len() + 6);
     assert_eq!(&records[..audit_before.len()], audit_before.as_slice());
     for (denial, denied_scope) in [
         (&records[audit_before.len()], &scope),
@@ -2371,6 +2607,7 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         &records[audit_before.len() + 2],
         &records[audit_before.len() + 3],
         &records[audit_before.len() + 4],
+        &records[audit_before.len() + 5],
     ] {
         assert!(rejected_identity
             .event_id
@@ -2440,6 +2677,15 @@ async fn management_rejects_stale_grantor_revision_by_release_process() {
     .await;
     wait_for_gateway(&mut process.0, address).await;
     let mut management = wait_for_management_client(management_address, &pki).await;
+    // The server persists its authentication audit before serving RPCs. A
+    // transport connection alone can race that write with our direct catalog
+    // transaction, so wait for an authenticated response before recovery.
+    management
+        .get_cluster_status(GetClusterStatusRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+        })
+        .await
+        .unwrap();
     let store = rockstream_storage::build_runtime_object_store(
         &storage.join("gateway-shard"),
         "gateway-shard",
@@ -2887,6 +3133,24 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         scoped_grants: Vec::new(),
     };
     let control_actor = gateway_actor.clone();
+    let independent_actor = SecurityPrincipal {
+        format_version: SECURITY_PRINCIPAL_FORMAT_VERSION,
+        id: PrincipalId(3),
+        display_name: "Independent release SQL actor".to_owned(),
+        enabled: true,
+        revision: 1,
+        login_methods: vec![LoginMethod::Oidc {
+            issuer: "https://issuer.example".to_owned(),
+            subject: "bob".to_owned(),
+        }],
+        preset_grants: vec![ScopedPresetGrant {
+            preset: PermissionPreset::Builder,
+            scope: PolicyScope::Namespace {
+                namespace: "public".to_owned(),
+            },
+        }],
+        scoped_grants: Vec::new(),
+    };
 
     let gateway_working_dir = temp.path().join("gateway-process");
     std::fs::create_dir_all(&gateway_working_dir).unwrap();
@@ -2905,6 +3169,59 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
     wait_for_gateway(&mut seed_process.0, seed_address).await;
     seed_process.0.kill().unwrap();
     seed_process.0.wait().unwrap();
+
+    let seed_store = rockstream_storage::build_runtime_object_store(
+        &gateway_storage.join("gateway-shard"),
+        "gateway-shard",
+    )
+    .unwrap();
+    let seed_catalog = DurableCatalogStore::recover(seed_store, "gateway")
+        .await
+        .unwrap();
+    let seed_revision = seed_catalog.get_revision().await + 1;
+    let independent_policy = serde_json::to_string(&(
+        independent_actor.enabled,
+        &independent_actor.preset_grants,
+        &independent_actor.scoped_grants,
+    ))
+    .unwrap();
+    let independent_audit = SecurityAuditRecord {
+        format_version: SECURITY_AUDIT_FORMAT_VERSION,
+        event_id: "release-test-independent-actor-provision".to_owned(),
+        timestamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+        actor: AuditIdentity::Verified("principal:1".to_owned()),
+        target: AuditField::Known("principal:3".to_owned()),
+        scope: AuditField::Known("cluster".to_owned()),
+        action: SecurityAuditClass::GrantChange,
+        outcome: SecurityAuditOutcome::Success,
+        correlation: AuditCorrelation::Unknown,
+        operation_id: AuditField::Known("3".to_owned()),
+        policy_revision: AuditField::Known(independent_actor.revision),
+        before_state: AuditField::NotApplicable,
+        after_state: AuditField::Known(format!(
+            "revision={};policy={independent_policy}",
+            independent_actor.revision
+        )),
+    };
+    seed_catalog
+        .commit_txn(
+            CatalogTxn::new(
+                seed_revision,
+                seed_revision,
+                vec![CatalogMutation::PutSecurityPrincipal {
+                    principal: independent_actor.clone(),
+                    expected_revision: None,
+                    grantor_revision: Some((PrincipalId(1), 1)),
+                    audit: independent_audit,
+                }],
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
 
     let control_working_dir = temp.path().join("control-process");
     std::fs::create_dir_all(&control_working_dir).unwrap();
@@ -3003,6 +3320,10 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         .unwrap();
     client
         .execute("CREATE TABLE active_subscription (id BIGINT)", &[])
+        .await
+        .unwrap();
+    client
+        .execute("CREATE TABLE independent_subscription (id BIGINT)", &[])
         .await
         .unwrap();
     client
@@ -3735,7 +4056,9 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         .dbname("test")
         .ssl_mode(tokio_postgres::config::SslMode::Require);
     let (pooled_client, pooled_connection) = pooled_config
-        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(pooled_tls))
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+            pooled_tls.clone(),
+        ))
         .await
         .expect("second OIDC session should connect for the same principal");
     let pooled_connection_task = tokio::spawn(pooled_connection);
@@ -3747,6 +4070,60 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         .map(|row| row.get::<_, i64>(0))
         .collect::<Vec<_>>();
     assert_eq!(allowed_pooled_rows, Vec::<i64>::new());
+
+    let mut independent_config = tokio_postgres::Config::new();
+    independent_config
+        .host("127.0.0.1")
+        .port(gateway_address.port())
+        .user("bob")
+        .password(BOB_TOKEN)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (independent_client, independent_connection) = independent_config
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+            pooled_tls.clone(),
+        ))
+        .await
+        .expect("the independent OIDC principal should connect");
+    let independent_connection_task = tokio::spawn(independent_connection);
+
+    let mut independent_subscription_config = tokio_postgres::Config::new();
+    independent_subscription_config
+        .host("127.0.0.1")
+        .port(gateway_address.port())
+        .user("bob")
+        .password(BOB_TOKEN)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (independent_subscription_client, independent_subscription_connection) =
+        independent_subscription_config
+            .connect(tokio_postgres_rustls::MakeRustlsConnect::new(pooled_tls))
+            .await
+            .expect("the independent principal should open a second session");
+    let independent_subscription_connection_task =
+        tokio::spawn(independent_subscription_connection);
+    let mut independent_subscription = Box::pin(
+        independent_subscription_client
+            .simple_query_raw("SUBSCRIBE independent_subscription AS OF NOW WITH SNAPSHOT")
+            .await
+            .unwrap(),
+    );
+    let independent_schema =
+        tokio::time::timeout(Duration::from_secs(5), independent_subscription.next())
+            .await
+            .expect("independent subscription schema should arrive within five seconds")
+            .expect("independent subscription stream ended before its schema")
+            .unwrap();
+    let tokio_postgres::SimpleQueryMessage::RowDescription(columns) = independent_schema else {
+        panic!("expected the independent subscription row schema, received {independent_schema:?}");
+    };
+    assert_eq!(
+        columns
+            .iter()
+            .map(|column| column.name())
+            .collect::<Vec<_>>(),
+        vec!["id", "mz_timestamp", "mz_diff"]
+    );
 
     let mut subscription = Box::pin(
         client
@@ -3841,6 +4218,55 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         "revocation must preserve the second authenticated session"
     );
 
+    assert_eq!(
+        independent_client
+            .execute("INSERT INTO independent_subscription VALUES (42)", &[])
+            .await
+            .unwrap(),
+        1,
+        "revoking Alice's grants must preserve Bob's independent write"
+    );
+    let independent_change = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match independent_subscription.next().await {
+                Some(Ok(tokio_postgres::SimpleQueryMessage::Row(row))) => {
+                    break (
+                        row.get(0).map(str::to_owned),
+                        row.get(1).map(str::to_owned),
+                        row.get(2).map(str::to_owned),
+                    );
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => panic!("Bob's active subscription was interrupted: {error}"),
+                None => panic!("Bob's active subscription ended after Alice's revocation"),
+            }
+        }
+    })
+    .await
+    .expect("Bob's committed write should reach his active subscription");
+    assert_eq!(independent_change.0.as_deref(), Some("42"));
+    assert!(
+        independent_change
+            .1
+            .as_deref()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(independent_change.2.as_deref(), Some("1"));
+    assert_eq!(
+        independent_client
+            .query("SELECT id FROM independent_subscription ORDER BY id", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        vec![42_i64],
+        "Bob's committed result remains visible after Alice's revocation"
+    );
+
     let mut principal_after_subscription_revocation = scoped_actor.clone();
     principal_after_subscription_revocation.revision = 5;
     let mut principals_after_subscription_revocation = principals_after_scoped_grant.clone();
@@ -3852,11 +4278,22 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
     let mut current_principals = control_catalog.list_security_principals().await.unwrap();
     current_principals.sort_by_key(|principal| principal.id);
     assert_eq!(current_principals, principals_after_subscription_revocation);
+    assert_eq!(
+        current_principals
+            .iter()
+            .find(|principal| principal.id == PrincipalId(3)),
+        Some(&independent_actor)
+    );
 
     control_catalog.refresh().await.unwrap();
     let audit_before_shutdown = control_catalog.list_security_audit_records().await.unwrap();
     drop(pooled_client);
     pooled_connection_task.abort();
+    drop(independent_subscription);
+    drop(independent_subscription_client);
+    independent_subscription_connection_task.abort();
+    drop(independent_client);
+    independent_connection_task.abort();
     drop(client);
     connection_task.abort();
     jwks_task.await.unwrap();
@@ -3892,6 +4329,13 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
     let mut principals_after = recovered.list_security_principals().await.unwrap();
     principals_after.sort_by_key(|principal| principal.id);
     assert_eq!(principals_after, principals_after_subscription_revocation);
+    assert_eq!(
+        recovered
+            .get_security_principal(PrincipalId(3))
+            .await
+            .unwrap(),
+        Some(independent_actor)
+    );
     let records = recovered.list_security_audit_records().await.unwrap();
     assert_eq!(records, audit_before_shutdown);
     let data_denials = records
@@ -5851,16 +6295,23 @@ async fn concurrent_release_process_admin_deletions_preserve_one_durable_adminis
     assert_eq!(deleted.deleted_revision, 2);
     assert_eq!(deleted.principal_id, expected_deleted_id);
     assert!(deleted.operation_id.parse::<u64>().is_ok_and(|id| id > 0));
-    assert!(matches!(
-        (rejected.code(), rejected.message()),
-        (
-            tonic::Code::FailedPrecondition,
-            "granting principal is unavailable"
-        ) | (
-            tonic::Code::Unauthenticated,
-            "management identity is no longer enabled"
-        )
-    ));
+    let rejection = (rejected.code(), rejected.message());
+    assert!(
+        matches!(
+            rejection,
+            (
+                tonic::Code::FailedPrecondition,
+                "granting principal is unavailable"
+            ) | (
+                tonic::Code::Unauthenticated,
+                "management identity is no longer enabled"
+            ) | (
+                tonic::Code::FailedPrecondition,
+                "principal deletion conflicts with current security policy"
+            )
+        ),
+        "unexpected concurrent administrator deletion rejection: {rejection:?}"
+    );
     assert!(process.0.try_wait().unwrap().is_none());
     drop(first_management);
     drop(second_management);
@@ -6456,6 +6907,19 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
     let shard_dir = storage.join("gateway-shard");
     let administrator = oidc_bootstrap_administrator();
     let reader = oidc_principal();
+    let disabled_reader = SecurityPrincipal {
+        format_version: SECURITY_PRINCIPAL_FORMAT_VERSION,
+        id: PrincipalId(3),
+        display_name: "Disabled OIDC data reader".to_string(),
+        enabled: false,
+        revision: 1,
+        login_methods: vec![LoginMethod::Oidc {
+            issuer: "https://issuer.example".to_string(),
+            subject: "bob".to_string(),
+        }],
+        preset_grants: reader.preset_grants.clone(),
+        scoped_grants: vec![],
+    };
     let principal_file = temp.path().join("administrator.json");
     std::fs::write(&principal_file, serde_json::to_vec(&administrator).unwrap()).unwrap();
     let run_bootstrap = || {
@@ -6551,6 +7015,53 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         )
         .await
         .unwrap();
+    let disabled_reader_policy = serde_json::to_string(&(
+        disabled_reader.enabled,
+        &disabled_reader.preset_grants,
+        &disabled_reader.scoped_grants,
+    ))
+    .unwrap();
+    let disabled_reader_audit = SecurityAuditRecord {
+        format_version: rockstream_types::authorization::SECURITY_AUDIT_FORMAT_VERSION,
+        event_id: "oidc-disabled-reader-grant".to_string(),
+        timestamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+        actor: AuditIdentity::Verified("principal:1".to_string()),
+        target: AuditField::Known("principal:3".to_string()),
+        scope: AuditField::Known("cluster".to_string()),
+        action: SecurityAuditClass::GrantChange,
+        outcome: SecurityAuditOutcome::Success,
+        correlation: AuditCorrelation::Unknown,
+        operation_id: AuditField::Known("3".to_string()),
+        policy_revision: AuditField::Known(1),
+        before_state: AuditField::NotApplicable,
+        after_state: AuditField::Known(format!("revision=1;policy={disabled_reader_policy}")),
+    };
+    durable
+        .commit_txn(
+            CatalogTxn::new(
+                3,
+                3,
+                vec![CatalogMutation::PutSecurityPrincipal {
+                    principal: disabled_reader.clone(),
+                    expected_revision: None,
+                    grantor_revision: Some((PrincipalId(1), 1)),
+                    audit: disabled_reader_audit,
+                }],
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        durable
+            .get_security_principal(disabled_reader.id)
+            .await
+            .unwrap(),
+        Some(disabled_reader.clone())
+    );
     drop(durable);
 
     let mut tls_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
@@ -6567,7 +7078,7 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
     let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jwks_addr = jwks_listener.local_addr().unwrap();
     let jwks_url = format!("http://{jwks_addr}/jwks");
-    let jwks_task = tokio::spawn(serve_jwks(jwks_listener, 4, 1));
+    let jwks_task = tokio::spawn(serve_jwks(jwks_listener, 5, 1));
 
     let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut process = start_gateway_process(
@@ -6629,6 +7140,14 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         Ok(_) => panic!("the denied table creation left a visible table"),
     };
     assert_eq!(absent_table.as_db_error().unwrap().code().code(), "42P01");
+
+    let disabled_error =
+        oidc_authentication_error_for_user(address.port(), "bob", BOB_TOKEN, &client_tls).await;
+    assert_eq!(disabled_error.as_db_error().unwrap().code().code(), "28000");
+    assert_eq!(
+        disabled_error.as_db_error().unwrap().message(),
+        "[RS-2400] auth.unauthenticated: verified OIDC identity has no enabled principal mapping. next_steps: Configure the issuer and subject in the durable security catalog"
+    );
 
     let mut expired = tokio_postgres::Config::new();
     expired
@@ -6753,6 +7272,83 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
     process.0.kill().unwrap();
     process.0.wait().unwrap();
 
+    let restarted_address: std::net::SocketAddr =
+        format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut restarted_process = start_gateway_process(
+        temp.path(),
+        &storage,
+        restarted_address,
+        &cert_path,
+        &key_path,
+        "oidc",
+        None,
+        "https://issuer.example",
+        "rockstream",
+        &jwks_url,
+    );
+    wait_for_gateway(&mut restarted_process.0, restarted_address).await;
+    let disabled_after_restart =
+        oidc_authentication_error_for_user(restarted_address.port(), "bob", BOB_TOKEN, &client_tls)
+            .await;
+    assert_eq!(
+        disabled_after_restart.as_db_error().unwrap().code().code(),
+        "28000"
+    );
+    assert_eq!(
+        disabled_after_restart.as_db_error().unwrap().message(),
+        "[RS-2400] auth.unauthenticated: verified OIDC identity has no enabled principal mapping. next_steps: Configure the issuer and subject in the durable security catalog"
+    );
+    let mut recovered_reader_login = tokio_postgres::Config::new();
+    recovered_reader_login
+        .host("127.0.0.1")
+        .port(restarted_address.port())
+        .user("alice")
+        .password(VALID_TOKEN)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (recovered_reader, recovered_connection) = recovered_reader_login
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+            client_tls.clone(),
+        ))
+        .await
+        .expect("the durable data-reader principal should authenticate after restart");
+    let recovered_connection_task = tokio::spawn(recovered_connection);
+    let recovered_rows = recovered_reader
+        .query("SELECT 1 AS value", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered_rows
+            .iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        vec![1i64]
+    );
+    let recovered_denial = recovered_reader
+        .execute("CREATE TABLE blocked_after_restart (id BIGINT)", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        recovered_denial.as_db_error().unwrap().code().code(),
+        "42501"
+    );
+    assert_eq!(
+        recovered_denial.as_db_error().unwrap().message(),
+        "[RS-2401] auth.permission_denied: principal 'alice' is not authorized for action 'TableCreate' on public.blocked_after_restart. next_steps: Request an authorized scoped grant, then retry."
+    );
+    let recovered_absent_table = recovered_reader
+        .query("SELECT * FROM blocked_after_restart", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        recovered_absent_table.as_db_error().unwrap().code().code(),
+        "42P01"
+    );
+    drop(recovered_reader);
+    recovered_connection_task.abort();
+    restarted_process.0.kill().unwrap();
+    restarted_process.0.wait().unwrap();
+
     let wrong_issuer_address: std::net::SocketAddr =
         format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut wrong_issuer_process = start_gateway_process(
@@ -6816,13 +7412,26 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         .await
         .unwrap();
     let records = recovered.list_security_audit_records().await.unwrap();
+    assert_eq!(records.len(), 18);
     assert_eq!(records[0].action, SecurityAuditClass::GrantChange);
     assert_eq!(records[0].outcome, SecurityAuditOutcome::Success);
     assert_eq!(records[1].action, SecurityAuditClass::GrantChange);
     assert_eq!(records[1].outcome, SecurityAuditOutcome::Success);
-    assert_eq!(records[2].action, SecurityAuditClass::AuthenticationSuccess);
-    assert_eq!(records[3].action, SecurityAuditClass::AuthorizationDenial);
-    assert_eq!(records[3].outcome, SecurityAuditOutcome::Denied);
+    assert_eq!(records[2].action, SecurityAuditClass::GrantChange);
+    assert_eq!(records[2].outcome, SecurityAuditOutcome::Success);
+    assert_eq!(records[3].action, SecurityAuditClass::AuthenticationSuccess);
+    assert_eq!(records[4].action, SecurityAuditClass::AuthorizationDenial);
+    assert_eq!(records[4].outcome, SecurityAuditOutcome::Denied);
+    assert_eq!(
+        records[4].actor,
+        AuditIdentity::Verified(
+            rockstream_gateway::auth::Principal::Oidc {
+                issuer: "https://issuer.example".to_string(),
+                sub: "alice".to_string(),
+            }
+            .actor()
+        )
+    );
     assert_eq!(
         records[3].actor,
         AuditIdentity::Verified(
@@ -6834,82 +7443,124 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         )
     );
     assert_eq!(
-        records[2].actor,
-        AuditIdentity::Verified(
-            rockstream_gateway::auth::Principal::Oidc {
-                issuer: "https://issuer.example".to_string(),
-                sub: "alice".to_string(),
-            }
-            .actor()
-        )
-    );
-    assert_eq!(
-        records[2].target,
+        records[3].target,
         AuditField::Known("principal:2".to_string())
     );
-    for record in &records[4..] {
-        assert_eq!(record.action, SecurityAuditClass::AuthenticationFailure);
-        assert_eq!(record.outcome, SecurityAuditOutcome::Failure);
-        assert_eq!(record.actor, AuditIdentity::Unknown);
-        assert_eq!(record.target, AuditField::Unknown);
-    }
-    let oversized_record = &records[8];
-    let mut normalized_oversized_record = oversized_record.clone();
-    normalized_oversized_record.event_id = "gateway-authn:<32 hex>".to_owned();
-    normalized_oversized_record.timestamp_ms = 0;
-    normalized_oversized_record.correlation = AuditCorrelation::Observed("<32 hex>".to_owned());
     assert_eq!(
-        normalized_oversized_record,
-        SecurityAuditRecord {
-            format_version: SECURITY_AUDIT_FORMAT_VERSION,
-            event_id: "gateway-authn:<32 hex>".to_owned(),
-            timestamp_ms: 0,
-            actor: AuditIdentity::Unknown,
-            target: AuditField::Unknown,
-            scope: AuditField::NotApplicable,
-            action: SecurityAuditClass::AuthenticationFailure,
-            outcome: SecurityAuditOutcome::Failure,
-            correlation: AuditCorrelation::Observed("<32 hex>".to_owned()),
-            operation_id: AuditField::NotApplicable,
-            policy_revision: AuditField::Unknown,
-            before_state: AuditField::NotApplicable,
-            after_state: AuditField::NotApplicable,
-        }
+        recovered
+            .get_security_principal(disabled_reader.id)
+            .await
+            .unwrap(),
+        Some(disabled_reader)
     );
-    let normalized_authentication_failures = records[4..]
+    let disabled_identity = AuditIdentity::Verified(
+        rockstream_gateway::auth::Principal::Oidc {
+            issuer: "https://issuer.example".to_string(),
+            sub: "bob".to_string(),
+        }
+        .actor(),
+    );
+    let disabled_authentication_failures = records
+        .iter()
+        .filter(|record| {
+            record.actor == disabled_identity
+                && record.action == SecurityAuditClass::AuthenticationFailure
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        disabled_authentication_failures.len(),
+        2,
+        "each disabled OIDC login attempt must have one durable failure audit: {records:#?}"
+    );
+    for record in disabled_authentication_failures {
+        let mut normalized_record = record.clone();
+        normalized_record.event_id = "gateway-authn:<32 hex>".to_string();
+        normalized_record.timestamp_ms = 0;
+        normalized_record.correlation = AuditCorrelation::Observed("<32 hex>".to_string());
+        assert_eq!(
+            normalized_record,
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: "gateway-authn:<32 hex>".to_string(),
+                timestamp_ms: 0,
+                actor: disabled_identity.clone(),
+                target: AuditField::Unknown,
+                scope: AuditField::NotApplicable,
+                action: SecurityAuditClass::AuthenticationFailure,
+                outcome: SecurityAuditOutcome::Failure,
+                correlation: AuditCorrelation::Observed("<32 hex>".to_string()),
+                operation_id: AuditField::NotApplicable,
+                policy_revision: AuditField::Unknown,
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::NotApplicable,
+            }
+        );
+    }
+    let unknown_authentication_failures = records
+        .iter()
+        .filter(|record| {
+            record.action == SecurityAuditClass::AuthenticationFailure
+                && record.actor == AuditIdentity::Unknown
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(unknown_authentication_failures.len(), 9);
+    let authentication_failures = records
+        .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthenticationFailure)
+        .collect::<Vec<_>>();
+    assert_eq!(authentication_failures.len(), 11);
+    for record in &authentication_failures {
+        let event_id = record
+            .event_id
+            .strip_prefix("gateway-authn-")
+            .expect("authentication audit ID");
+        assert_eq!(event_id.len(), 32);
+        assert!(u128::from_str_radix(event_id, 16).is_ok());
+        assert!(record.timestamp_ms > 0);
+        assert!(matches!(
+            &record.correlation,
+            AuditCorrelation::Observed(value)
+                if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
+        ));
+    }
+    let normalized_authentication_failures = unknown_authentication_failures
         .iter()
         .map(|record| {
-            let event_id = record
-                .event_id
-                .strip_prefix("gateway-authn-")
-                .expect("authentication audit ID");
-            assert_eq!(event_id.len(), 32);
-            assert!(u128::from_str_radix(event_id, 16).is_ok());
-            assert!(record.timestamp_ms > 0);
-            assert!(matches!(
-                &record.correlation,
-                AuditCorrelation::Observed(value)
-                    if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
-            ));
-            let mut normalized_record = record.clone();
+            let mut normalized_record = (**record).clone();
             normalized_record.event_id = "gateway-authn:<32 hex>".to_owned();
             normalized_record.timestamp_ms = 0;
             normalized_record.correlation = AuditCorrelation::Observed("<32 hex>".to_owned());
             normalized_record
         })
         .collect::<Vec<_>>();
-    let authentication_event_ids = records[4..]
+    let authentication_event_ids = records
         .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthenticationFailure)
         .map(|record| record.event_id.as_str())
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(
         authentication_event_ids.len(),
-        normalized_authentication_failures.len(),
+        11,
         "authentication failure event IDs must be unique"
     );
+    let expected_unknown_authentication_failure = SecurityAuditRecord {
+        format_version: SECURITY_AUDIT_FORMAT_VERSION,
+        event_id: "gateway-authn:<32 hex>".to_owned(),
+        timestamp_ms: 0,
+        actor: AuditIdentity::Unknown,
+        target: AuditField::Unknown,
+        scope: AuditField::NotApplicable,
+        action: SecurityAuditClass::AuthenticationFailure,
+        outcome: SecurityAuditOutcome::Failure,
+        correlation: AuditCorrelation::Observed("<32 hex>".to_owned()),
+        operation_id: AuditField::NotApplicable,
+        policy_revision: AuditField::Unknown,
+        before_state: AuditField::NotApplicable,
+        after_state: AuditField::NotApplicable,
+    };
     assert_eq!(
         normalized_authentication_failures,
-        vec![normalized_oversized_record.clone(); 9]
+        vec![expected_unknown_authentication_failure; 9]
     );
     let serialized_audit = serde_json::to_string(&records).unwrap();
     assert!(!serialized_audit.contains("bad-token"));
@@ -6917,6 +7568,223 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
     assert!(!serialized_audit.contains(&oversized_token));
     assert!(!serialized_audit.contains(&wrong_algorithm_token));
     assert!(!serialized_audit.contains(FUTURE_NBF_TOKEN));
+}
+
+#[tokio::test]
+async fn oidc_expired_jwks_refresh_failure_bounds_waiters_and_recovers_in_release_process() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("node-storage");
+    let shard_dir = storage.join("gateway-shard");
+    let mut administrator = oidc_bootstrap_administrator();
+    administrator.login_methods = vec![LoginMethod::Oidc {
+        issuer: "https://issuer.example".to_string(),
+        subject: "alice".to_string(),
+    }];
+    let principal_file = temp.path().join("administrator.json");
+    std::fs::write(&principal_file, serde_json::to_vec(&administrator).unwrap()).unwrap();
+    let bootstrap = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        .arg("--json")
+        .arg("security")
+        .arg("preprovision-admin")
+        .arg("--storage")
+        .arg(&storage)
+        .arg("--layout")
+        .arg("gateway")
+        .arg("--principal-file")
+        .arg(&principal_file)
+        .arg("--operation-id")
+        .arg("1")
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert!(
+        bootstrap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bootstrap.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(bootstrap.stdout).unwrap(),
+        "{\n  \"principal_id\": 1,\n  \"catalog_revision\": 1\n}\n"
+    );
+
+    let mut tls_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    tls_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let tls_cert = tls_params.self_signed(&tls_key).unwrap();
+    let cert_path = temp.path().join("gateway.pem");
+    let key_path = temp.path().join("gateway-key.pem");
+    std::fs::write(&cert_path, tls_cert.pem()).unwrap();
+    std::fs::write(&key_path, tls_key.serialize_pem()).unwrap();
+
+    let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jwks_addr = jwks_listener.local_addr().unwrap();
+    let jwks_url = format!("http://{jwks_addr}/jwks");
+    let (refresh_started_tx, refresh_started_rx) = tokio::sync::oneshot::channel();
+    let (release_refresh_tx, release_refresh_rx) = tokio::sync::oneshot::channel();
+    let jwks_task = tokio::spawn(serve_jwks_with_blocked_expired_refresh(
+        jwks_listener,
+        refresh_started_tx,
+        release_refresh_rx,
+    ));
+    let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let metrics_addr: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let metrics_addr_arg = metrics_addr.to_string();
+    let mut process = start_gateway_process_with_metrics(
+        temp.path(),
+        &storage,
+        address,
+        &cert_path,
+        &key_path,
+        "oidc",
+        None,
+        "https://issuer.example",
+        "rockstream",
+        &jwks_url,
+        Some(&metrics_addr_arg),
+    );
+    wait_for_gateway(&mut process.0, address).await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(tls_cert.der().clone()).unwrap();
+    let client_tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    wait_for_jwks_refresh_waiter_metric(metrics_addr, 0).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let leader_tls = client_tls.clone();
+    let leader = tokio::spawn(async move {
+        oidc_authentication_query(address.port(), VALID_TOKEN, &leader_tls).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), refresh_started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let waiters = (0..64)
+        .map(|_| {
+            let client_tls = client_tls.clone();
+            tokio::spawn(async move {
+                oidc_authentication_query(address.port(), VALID_TOKEN, &client_tls).await
+            })
+        })
+        .collect::<Vec<_>>();
+    wait_for_jwks_refresh_waiter_metric(metrics_addr, 64).await;
+
+    let overflow = oidc_authentication_query(address.port(), VALID_TOKEN, &client_tls)
+        .await
+        .unwrap_err();
+    assert_eq!(overflow.as_db_error().unwrap().code().code(), "28000");
+    assert_eq!(
+        overflow.as_db_error().unwrap().message(),
+        "[RS-2400] auth.unauthenticated: OIDC JWKS refresh wait capacity is full. next_steps: Provide valid credentials (Bearer token or mTLS certificate)"
+    );
+
+    release_refresh_tx.send(()).unwrap();
+    let refresh_error = leader.await.unwrap().unwrap_err();
+    assert_eq!(refresh_error.as_db_error().unwrap().code().code(), "28000");
+    assert_eq!(
+        refresh_error.as_db_error().unwrap().message(),
+        "[RS-2400] auth.unauthenticated: OIDC JWKS endpoint returned an unsuccessful status. next_steps: Provide valid credentials (Bearer token or mTLS certificate)"
+    );
+    for waiter in waiters {
+        assert_eq!(waiter.await.unwrap().unwrap(), vec![1]);
+    }
+    wait_for_jwks_refresh_waiter_metric(metrics_addr, 0).await;
+    jwks_task.await.unwrap();
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+
+    let store =
+        rockstream_storage::build_runtime_object_store(&shard_dir, "gateway-shard").unwrap();
+    let recovered = DurableCatalogStore::recover(store, "gateway")
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.list_security_principals().await.unwrap(),
+        vec![administrator.clone()]
+    );
+    let records = recovered.list_security_audit_records().await.unwrap();
+    assert_eq!(records.len(), 67);
+    assert_eq!(
+        records[0],
+        expected_bootstrap_audit(&administrator, 1, records[0].timestamp_ms)
+    );
+    assert!(records[0].timestamp_ms > 0);
+    let authentication_records = &records[1..];
+    let failures = authentication_records
+        .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthenticationFailure)
+        .collect::<Vec<_>>();
+    let successes = authentication_records
+        .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthenticationSuccess)
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(successes.len(), 64);
+    for record in failures {
+        assert_eq!(record.format_version, SECURITY_AUDIT_FORMAT_VERSION);
+        assert_eq!(record.actor, AuditIdentity::Unknown);
+        assert_eq!(record.target, AuditField::Unknown);
+        assert_eq!(record.scope, AuditField::NotApplicable);
+        assert_eq!(record.outcome, SecurityAuditOutcome::Failure);
+        assert_eq!(record.operation_id, AuditField::NotApplicable);
+        assert_eq!(record.policy_revision, AuditField::Unknown);
+        assert_eq!(record.before_state, AuditField::NotApplicable);
+        assert_eq!(record.after_state, AuditField::NotApplicable);
+        assert!(record.timestamp_ms > 0);
+        let event_id = record.event_id.strip_prefix("gateway-authn-").unwrap();
+        assert_eq!(event_id.len(), 32);
+        assert!(u128::from_str_radix(event_id, 16).is_ok());
+        assert!(matches!(
+            &record.correlation,
+            AuditCorrelation::Observed(value)
+                if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
+        ));
+    }
+    for record in successes {
+        assert_eq!(record.format_version, SECURITY_AUDIT_FORMAT_VERSION);
+        assert_eq!(
+            record.actor,
+            AuditIdentity::Verified(
+                rockstream_gateway::auth::Principal::Oidc {
+                    issuer: "https://issuer.example".to_string(),
+                    sub: "alice".to_string(),
+                }
+                .actor()
+            )
+        );
+        assert_eq!(record.target, AuditField::Known("principal:1".to_string()));
+        assert_eq!(record.scope, AuditField::NotApplicable);
+        assert_eq!(record.outcome, SecurityAuditOutcome::Success);
+        assert_eq!(record.operation_id, AuditField::NotApplicable);
+        assert_eq!(record.policy_revision, AuditField::Known(1));
+        assert_eq!(record.before_state, AuditField::NotApplicable);
+        assert_eq!(record.after_state, AuditField::NotApplicable);
+        assert!(record.timestamp_ms > 0);
+        let event_id = record.event_id.strip_prefix("gateway-authn-").unwrap();
+        assert_eq!(event_id.len(), 32);
+        assert!(u128::from_str_radix(event_id, 16).is_ok());
+        assert!(matches!(
+            &record.correlation,
+            AuditCorrelation::Observed(value)
+                if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
+        ));
+    }
+    assert_eq!(
+        authentication_records
+            .iter()
+            .map(|record| record.event_id.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        66
+    );
+    assert!(!serde_json::to_string(&records)
+        .unwrap()
+        .contains(VALID_TOKEN));
 }
 
 async fn assert_oidc_startup_rejected_before_listening(
@@ -7158,6 +8026,165 @@ async fn oidc_startup_rejects_each_missing_required_setting_before_listening() {
         assert!(tokio::net::TcpStream::connect(address).await.is_err());
         assert!(!storage.exists(), "missing OIDC {missing} created storage");
     }
+}
+
+#[tokio::test]
+async fn release_process_rejects_corrupt_durable_scram_catalog_before_listener() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("corrupt-scram-storage");
+    let snapshots = storage.join("gateway-shard/gateway/catalog/snapshots");
+    std::fs::create_dir_all(&snapshots).unwrap();
+    std::fs::write(snapshots.join("00000000000000000001.snap"), b"not json").unwrap();
+
+    let mut tls_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    tls_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let tls_cert = tls_params.self_signed(&tls_key).unwrap();
+    let cert_path = temp.path().join("gateway.pem");
+    let key_path = temp.path().join("gateway-key.pem");
+    std::fs::write(&cert_path, tls_cert.pem()).unwrap();
+    std::fs::write(&key_path, tls_key.serialize_pem()).unwrap();
+
+    let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_gateway_process(
+        temp.path(),
+        &storage,
+        address,
+        &cert_path,
+        &key_path,
+        "scram",
+        None,
+        "",
+        "",
+        "",
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        if tokio::net::TcpStream::connect(address).await.is_ok() || Instant::now() >= deadline {
+            process.0.kill().unwrap();
+            let status = process.0.wait().unwrap();
+            let mut stderr = String::new();
+            process
+                .0
+                .stderr
+                .as_mut()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("gateway opened a listener or did not reject corrupt SCRAM storage ({status}): {stderr}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let mut stderr = String::new();
+    process
+        .0
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "unexpected startup status: {stderr}"
+    );
+    let correlation_id = stderr
+        .split("correlation_id=")
+        .nth(1)
+        .and_then(|value| value.split_whitespace().next())
+        .expect("startup diagnostic correlation id");
+    let normalized = stderr.replace(correlation_id, "<correlation_id>");
+    assert_eq!(
+        normalized.trim_end(),
+        "[RS-0003] storage.unavailable: Storage unavailable (detail=gateway durable catalog recovery failed: [RS-1003] malformed catalog snapshot: expected ident at line 1 column 2; next_steps: inspect snapshot file) (correlation_id=<correlation_id> context=detail=gateway durable catalog recovery failed: [RS-1003] malformed catalog snapshot: expected ident at line 1 column 2; next_steps: inspect snapshot file) next_steps: Verify storage directory permissions and disk space.\n  next steps: Check that the durable catalog is intact and storage is accessible."
+    );
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn release_process_rejects_unavailable_scram_storage_before_listener() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("unavailable-scram-storage");
+    std::fs::write(&storage, b"not a directory").unwrap();
+
+    let mut tls_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    tls_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let tls_cert = tls_params.self_signed(&tls_key).unwrap();
+    let cert_path = temp.path().join("gateway.pem");
+    let key_path = temp.path().join("gateway-key.pem");
+    std::fs::write(&cert_path, tls_cert.pem()).unwrap();
+    std::fs::write(&key_path, tls_key.serialize_pem()).unwrap();
+
+    let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_gateway_process(
+        temp.path(),
+        &storage,
+        address,
+        &cert_path,
+        &key_path,
+        "scram",
+        None,
+        "",
+        "",
+        "",
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        if tokio::net::TcpStream::connect(address).await.is_ok() || Instant::now() >= deadline {
+            process.0.kill().unwrap();
+            let status = process.0.wait().unwrap();
+            let mut stderr = String::new();
+            process
+                .0
+                .stderr
+                .as_mut()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("gateway opened a listener or did not reject unavailable SCRAM storage ({status}): {stderr}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let mut stderr = String::new();
+    process
+        .0
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "unexpected startup status: {stderr}"
+    );
+    let correlation_id = stderr
+        .split("correlation_id=")
+        .nth(1)
+        .and_then(|value| value.split_whitespace().next())
+        .expect("startup diagnostic correlation id");
+    let normalized = stderr
+        .replace(correlation_id, "<correlation_id>")
+        .replace(storage.to_str().unwrap(), "<storage>");
+    assert_eq!(
+        normalized.trim_end(),
+        "[RS-0003] storage.unavailable: Storage unavailable (detail=could not create storage directory <storage>: File exists (os error 17)) (correlation_id=<correlation_id> context=detail=could not create storage directory <storage>: File exists (os error 17)) next_steps: Verify storage directory permissions and disk space.\n  next steps: Check that the parent path exists and is writable."
+    );
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
 }
 
 #[tokio::test]
@@ -7830,6 +8857,19 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         )
         .await
         .unwrap();
+    let secret_marker = "malformed-secret-fixture";
+    let malformed = format!("ALTER SECRET pg_auth SET (PASSWORD = '{secret_marker}'");
+    let error = client.simple_query(&malformed).await.unwrap_err();
+    let db_error = error.as_db_error().unwrap();
+    assert_eq!(db_error.severity(), "ERROR");
+    assert_eq!(db_error.code().code(), "42601");
+    assert_eq!(
+        db_error.message(),
+        "[RS-2424] secret.ddl_invalid: unterminated parentheses in ALTER SECRET. Next steps: syntax: ALTER SECRET <name> SET (KEY = 'VAL', ...)"
+    );
+    assert_eq!(db_error.detail(), None);
+    assert_eq!(db_error.hint(), None);
+    assert!(!error.to_string().contains(secret_marker));
     client
         .simple_query("CREATE TABLE orders (id BIGINT, amount BIGINT)")
         .await
@@ -8052,6 +9092,8 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
     assert_eq!(before_restart.len(), 1);
     assert_eq!(before_restart[0][0].as_deref(), Some("pg_auth"));
     assert_eq!(before_restart[0][1].as_deref(), Some("postgres_role"));
+    assert_eq!(before_restart[0][4].as_deref(), Some("2"));
+    assert_eq!(before_restart[0][5].as_deref(), Some("[\"orders\"]"));
     assert!(!serde_json::to_string(&before_restart)
         .unwrap()
         .contains("rotated-fixture-value"));
@@ -10581,8 +11623,8 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         management_address,
         &pki,
         Some((minio_port, bucket)),
-        false,
-        Some(operator),
+        true,
+        Some(operator.clone()),
         true,
         false,
     )
@@ -10636,8 +11678,74 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         })
         .await
         .unwrap_err();
-    assert_eq!(denial.code(), tonic::Code::PermissionDenied);
-    assert_eq!(denial.message(), "management action is not authorized");
+    assert_eq!(denial.code(), tonic::Code::NotFound);
+    assert_eq!(denial.message(), "support artifact not found or expired");
+
+    let changed_grants_id = uuid::Uuid::new_v4().to_string();
+    let changed_grants = admin
+        .set_security_principal_grants(SetSecurityPrincipalGrantsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: operator.id.0,
+            expected_revision: operator.revision,
+            expected_grantor_revision: 1,
+            idempotency_key: changed_grants_id.clone(),
+            preset_grants: vec![SecurityPresetGrant {
+                preset: "operator".to_owned(),
+                scope_json: serde_json::to_string(&PolicyScope::Node {
+                    node_id: "worker-999".to_owned(),
+                })
+                .unwrap(),
+            }],
+            scoped_grants: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    assert_eq!(changed_grants.operation_id, changed_grants_id);
+    assert_eq!(changed_grants.state, "succeeded");
+    assert_eq!(changed_grants.phase, "security_policy_committed");
+
+    let scope_denial = client
+        .download_support_artifact(DownloadSupportArtifactRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            opaque_id: artifact_id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(scope_denial.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        scope_denial.message(),
+        "management action is not authorized"
+    );
+
+    let restored_grants_id = uuid::Uuid::new_v4().to_string();
+    let restored_grants = admin
+        .set_security_principal_grants(SetSecurityPrincipalGrantsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: operator.id.0,
+            expected_revision: operator.revision + 1,
+            expected_grantor_revision: 1,
+            idempotency_key: restored_grants_id.clone(),
+            preset_grants: vec![SecurityPresetGrant {
+                preset: "operator".to_owned(),
+                scope_json: serde_json::to_string(&PolicyScope::Cluster).unwrap(),
+            }],
+            scoped_grants: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    assert_eq!(restored_grants.operation_id, restored_grants_id);
+    assert_eq!(restored_grants.state, "succeeded");
+    assert_eq!(restored_grants.phase, "security_policy_committed");
+
+    let (content, expires_at_ms) = download_support_artifact(&mut client, &artifact_id).await;
+    assert_eq!(String::from_utf8(content).unwrap(), expected_content);
+    assert_eq!(expires_at_ms, artifact.expires_at_ms);
 
     process.0.kill().unwrap();
     process.0.wait().unwrap();
@@ -10654,12 +11762,12 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         .iter()
         .filter(|record| {
             record.action == SecurityAuditClass::AuthorizationDenial
-                && record.target == AuditField::Known("SupportDownload".to_owned())
+                && record.target == AuditField::Known(format!("support-artifact:{artifact_id}"))
         })
         .collect::<Vec<_>>();
     assert_eq!(denials.len(), 1);
     let denial = denials[0];
-    assert!(denial.event_id.starts_with("management-denial-"));
+    assert!(denial.event_id.starts_with("support-artifact-"));
     assert!(denial.timestamp_ms > 0);
     assert_eq!(
         denial,
@@ -10668,7 +11776,7 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
             event_id: denial.event_id.clone(),
             timestamp_ms: denial.timestamp_ms,
             actor: AuditIdentity::Verified("principal:1".to_owned()),
-            target: AuditField::Known("SupportDownload".to_owned()),
+            target: AuditField::Known(format!("support-artifact:{artifact_id}")),
             scope: AuditField::Known(
                 serde_json::to_string(&PolicyScope::Artifact {
                     opaque_id: artifact_id,
@@ -10684,6 +11792,54 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
             after_state: AuditField::NotApplicable,
         }
     );
+
+    let scope_denials = audits
+        .iter()
+        .filter(|record| {
+            record.action == SecurityAuditClass::AuthorizationDenial
+                && record.actor == AuditIdentity::Verified("principal:2".to_owned())
+                && record.target == AuditField::Known("SupportGenerate".to_owned())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(scope_denials.len(), 1);
+    let scope_denial = scope_denials[0];
+    let event_id = scope_denial
+        .event_id
+        .strip_prefix("management-denial-")
+        .expect("scope denial audit ID");
+    assert!(uuid::Uuid::parse_str(event_id).is_ok());
+    assert!(scope_denial.timestamp_ms > 0);
+    let mut normalized_scope_denial = (*scope_denial).clone();
+    normalized_scope_denial.event_id = "management-denial:<uuid>".to_owned();
+    normalized_scope_denial.timestamp_ms = 0;
+    assert_eq!(
+        normalized_scope_denial,
+        SecurityAuditRecord {
+            format_version: SECURITY_AUDIT_FORMAT_VERSION,
+            event_id: "management-denial:<uuid>".to_owned(),
+            timestamp_ms: 0,
+            actor: AuditIdentity::Verified("principal:2".to_owned()),
+            target: AuditField::Known("SupportGenerate".to_owned()),
+            scope: AuditField::Known(serde_json::to_string(&PolicyScope::Cluster).unwrap()),
+            action: SecurityAuditClass::AuthorizationDenial,
+            outcome: SecurityAuditOutcome::Denied,
+            correlation: AuditCorrelation::Unknown,
+            operation_id: AuditField::NotApplicable,
+            policy_revision: AuditField::Known(operator.revision + 1),
+            before_state: AuditField::NotApplicable,
+            after_state: AuditField::NotApplicable,
+        }
+    );
+    let mut expected_operator = operator;
+    expected_operator.revision += 2;
+    assert_eq!(
+        catalog
+            .get_security_principal(expected_operator.id)
+            .await
+            .unwrap()
+            .unwrap(),
+        expected_operator
+    );
 }
 
 #[tokio::test]
@@ -10697,7 +11853,8 @@ async fn operator_scoped_backup_grant_keeps_support_artifact_sanitized() {
         .expect("MinIO is required for scoped-backup release qualification");
     let temp = tempfile::tempdir().unwrap();
     let storage = temp.path().join("control-storage");
-    let backup_destination = temp.path().join("scoped-backup");
+    let protected_request_fixture = "scoped-backup-protected-request-fixture-7319";
+    let backup_destination = temp.path().join(protected_request_fixture);
     let pki = rockstream_test_support::pki::TestPki::generate();
     let control_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
@@ -10943,6 +12100,28 @@ async fn operator_scoped_backup_grant_keeps_support_artifact_sanitized() {
     };
     assert_eq!(completed.progress, "100%");
     assert_eq!(completed.phase, "completed");
+
+    let artifact_id = uuid::Uuid::new_v4().to_string();
+    let artifact = client
+        .generate_support_artifact(GenerateSupportArtifactRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            node_id: String::new(),
+            idempotency_key: artifact_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(artifact.opaque_id, artifact_id);
+    let generated_at_ms = artifact.expires_at_ms - 600_000;
+    let expected_content = format!(
+        "{{\"format_version\":1,\"generated_at_ms\":{generated_at_ms},\"scope\":\"cluster\",\"source_version\":\"rockstream:{}\",\"topology_revision\":1,\"active_operations\":1,\"retained_operations\":4,\"node\":null}}",
+        env!("CARGO_PKG_VERSION")
+    );
+    let (content, expires_at_ms) = download_support_artifact(&mut client, &artifact_id).await;
+    let content = String::from_utf8(content).unwrap();
+    assert_eq!(content, expected_content);
+    assert!(!content.contains(protected_request_fixture));
+    assert_eq!(expires_at_ms, artifact.expires_at_ms);
 
     process.0.kill().unwrap();
     process.0.wait().unwrap();
@@ -11416,6 +12595,7 @@ async fn support_artifact_reconciles_durable_boundaries_after_process_exit() {
             true,
             false,
             Some(*boundary),
+            None,
         )
         .await;
         wait_for_gateway(&mut crashed.0, control_address).await;
@@ -11674,6 +12854,7 @@ async fn support_artifact_reconciles_durable_boundaries_after_process_exit() {
         true,
         true,
         Some("cleanup-after-delete"),
+        None,
     )
     .await;
     let exit_status = tokio::time::timeout(Duration::from_secs(10), async {
@@ -11792,30 +12973,34 @@ async fn concurrent_processes_reconcile_same_support_artifact_request() {
         .expect("MinIO is required for multi-process support-artifact contention");
     let temp = tempfile::tempdir().unwrap();
     let pki = rockstream_test_support::pki::TestPki::generate();
-    let control_a = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let management_a = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let control_b = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let management_b = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let control_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_a = control_a_listener.local_addr().unwrap();
+    let management_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let management_a = management_a_listener.local_addr().unwrap();
+    let control_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_b = control_b_listener.local_addr().unwrap();
+    let management_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let management_b = management_b_listener.local_addr().unwrap();
     let minio = Some((minio_port, bucket));
-    let mut process_a = start_control_process(
+    let mut process_a = start_control_process_with_reserved_ports(
         temp.path(),
         &temp.path().join("control-a"),
         control_a,
         management_a,
         &pki,
         minio,
-        true,
+        (control_a_listener, management_a_listener),
     )
     .await;
     wait_for_gateway(&mut process_a.0, control_a).await;
-    let mut process_b = start_control_process(
+    let mut process_b = start_control_process_with_reserved_ports(
         temp.path(),
         &temp.path().join("control-b"),
         control_b,
         management_b,
         &pki,
         minio,
-        true,
+        (control_b_listener, management_b_listener),
     )
     .await;
     wait_for_gateway(&mut process_b.0, control_b).await;
